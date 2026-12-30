@@ -283,16 +283,12 @@ impl DownloaderView {
             entries,
             name_order: browser.name_order,
             output_dir: self.settings.output_dir.clone(),
-            threads: self.settings.threads,
+            limits: self.settings.limits,
             cookie: login.cookie.clone(),
         };
         drop(browser);
         drop(login);
-        batch.start(
-            self.snapshot.clone(),
-            self.history.clone(),
-            self.pause_flag.clone(),
-        );
+        batch.start(self.snapshot.clone(), self.history.clone());
         self.page = Page::Tasks;
         cx.notify();
     }

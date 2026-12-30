@@ -8,6 +8,8 @@ pub mod planner;
 pub mod probe;
 pub mod qmeta;
 pub mod qrlogin;
+pub mod queue;
+pub mod run_log;
 
 pub use downloader::{DownloadConfig, DownloadEvent, DownloadResult, Downloader};
 pub use planner::{Segment, split};

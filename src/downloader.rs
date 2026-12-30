@@ -1,11 +1,11 @@
-//! Range 下载执行器。worker 只负责网络读取，所有写入都以绝对偏移落到同一个文件。
+//! 每个文件使用独立的分片队列和断点账本。单文件内所有写入都使用绝对偏移。
 
 use crate::{
     planner::{Segment, split},
     probe::{parse_worker_range, probe},
     qmeta::{self, QMeta},
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{Client, StatusCode, header};
 use std::{
     fs::{self, File, OpenOptions},
@@ -19,7 +19,8 @@ use std::{
 };
 use tokio::{sync::mpsc, task::JoinSet, time::sleep};
 
-/// 下载任务配置。
+const MAX_RETRIES: u32 = 7;
+
 #[derive(Debug, Clone)]
 pub struct DownloadConfig {
     pub url: String,
@@ -29,20 +30,30 @@ pub struct DownloadConfig {
     pub pause: Option<Arc<AtomicBool>>,
 }
 
-/// 发送给 UI 或命令行的下载事件。
 #[derive(Debug, Clone)]
 pub enum DownloadEvent {
-    /// 已完成字节数、总字节数、瞬时状态文本。
+    Planned {
+        total: u64,
+        connections: usize,
+        segments: usize,
+        resumed: u64,
+        ranged: bool,
+    },
+    Retry {
+        segment: usize,
+        retry: u32,
+        max_retries: u32,
+        wait: Duration,
+        reason: String,
+    },
     Progress {
         written: u64,
         total: u64,
         state: String,
     },
-    /// 任务进入终态。
     Finished(DownloadResult),
 }
 
-/// 下载结果摘要。
 #[derive(Debug, Clone)]
 pub struct DownloadResult {
     pub output: PathBuf,
@@ -50,102 +61,170 @@ pub struct DownloadResult {
     pub segments: usize,
 }
 
-/// 可复用的 HTTP 下载器。
 #[derive(Clone)]
 pub struct Downloader {
     client: Client,
 }
 
+// 一个文件只保存一份分片表。已写总量随写入递增，避免每个数据块都遍历所有分片。
+struct Transfer {
+    config: DownloadConfig,
+    segments: Vec<Segment>,
+    meta_path: PathBuf,
+    events: mpsc::UnboundedSender<DownloadEvent>,
+    writer: Mutex<Writer>,
+    next: AtomicUsize,
+}
+
+struct Writer {
+    file: File,
+    meta: QMeta,
+    written: u64,
+    last_save: Instant,
+    last_event: Instant,
+}
+
+impl Transfer {
+    fn progress(&self, writer: &Writer) {
+        let _ = self.events.send(DownloadEvent::Progress {
+            written: writer.written,
+            total: writer.meta.total,
+            state: "running".into(),
+        });
+    }
+
+    fn write_chunk(&self, part: Segment, offset: u64, chunk: &[u8]) -> Result<()> {
+        let len = chunk.len() as u64;
+        ensure!(
+            len <= part.len() - offset,
+            "分片 {} 数据超出范围",
+            part.index + 1
+        );
+        let mut writer = self.writer.lock().unwrap();
+        writer.file.seek(SeekFrom::Start(part.start + offset))?;
+        writer
+            .file
+            .write_all(chunk)
+            .context("写入文件失败，请检查磁盘空间和文件夹权限")?;
+        writer.meta.written[part.index] = offset + len;
+        writer.written += len;
+        if writer.last_event.elapsed() >= Duration::from_millis(150)
+            || writer.written == writer.meta.total
+        {
+            self.progress(&writer);
+            writer.last_event = Instant::now();
+        }
+        if writer.last_save.elapsed() >= Duration::from_secs(1) {
+            qmeta::save(&self.meta_path, &writer.meta, &self.segments)?;
+            writer.last_save = Instant::now();
+        }
+        Ok(())
+    }
+
+    async fn wait_if_paused(&self) {
+        if let Some(pause) = &self.config.pause {
+            while pause.load(Ordering::Relaxed) {
+                sleep(Duration::from_millis(150)).await;
+            }
+        }
+    }
+}
+
 impl Downloader {
-    /// 构造复用连接池的客户端，并统一设置下载请求头。
     pub fn new() -> Result<Self> {
         let client = Client::builder()
             .pool_max_idle_per_host(2048)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
             .user_agent("feiwu-rust/0.2")
             .build()
             .context("创建 HTTP 客户端失败")?;
         Ok(Self { client })
     }
 
-    /// 执行一次可恢复的分片下载，并在通道中报告进度。
     pub async fn run(
         &self,
         config: DownloadConfig,
         events: mpsc::UnboundedSender<DownloadEvent>,
     ) -> Result<DownloadResult> {
-        if config.threads == 0 || config.url.is_empty() {
-            return Err(anyhow!("URL 和线程数必须有效"));
-        }
-        let probe_result = probe(&self.client, &config.url, config.cookie.as_deref()).await?;
-        let mut segments = split(probe_result.total, config.threads);
-        let ranged = probe_result.accepts_ranges;
-        if !ranged {
-            segments = vec![Segment {
+        ensure!(
+            config.threads > 0 && !config.url.is_empty(),
+            "URL 和线程数必须有效"
+        );
+        let info = probe(&self.client, &config.url, config.cookie.as_deref()).await?;
+        let total = info.total;
+        let ranged = info.accepts_ranges;
+        let segments = if ranged || total == 0 {
+            split(total, config.threads)
+        } else {
+            vec![Segment {
                 index: 0,
                 start: 0,
-                end: probe_result.total - 1,
-            }];
+                end: total - 1,
+            }]
+        };
+        if let Some(parent) = config.output.parent() {
+            fs::create_dir_all(parent).context("无法创建下载文件夹")?;
         }
-        prepare_parent(&config.output)?;
         let meta_path = qmeta_path(&config.output);
-        let written = load_or_reset(&config.output, &meta_path, probe_result.total, &segments)?;
-        let file = Arc::new(Mutex::new(
-            OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .open(&config.output)?,
-        ));
-        let ledger = Arc::new(Mutex::new(written));
-        let last_save = Arc::new(Mutex::new(Instant::now()));
-        let if_range = probe_result.if_range.clone();
-        let next_segment = Arc::new(AtomicUsize::new(0));
-        let completed = ledger.lock().unwrap().iter().sum::<u64>();
-        let _ = events.send(DownloadEvent::Progress {
-            written: completed,
-            total: probe_result.total,
-            state: "running".into(),
+        let written = load_or_reset(&config.output, &meta_path, total, &segments, ranged)
+            .context("无法准备下载文件，请检查磁盘空间和文件夹权限")?;
+        let resumed = written.iter().sum::<u64>();
+        let remaining = segments
+            .iter()
+            .zip(&written)
+            .filter(|(s, n)| s.len() > **n)
+            .count();
+        let connections = config.threads.min(remaining).min(2048);
+        let _ = events.send(DownloadEvent::Planned {
+            total,
+            connections,
+            segments: segments.len(),
+            resumed,
+            ranged,
         });
+        let result = DownloadResult {
+            output: config.output.clone(),
+            total,
+            segments: segments.len(),
+        };
+        if connections == 0 {
+            fs::remove_file(&meta_path).ok();
+            let _ = events.send(DownloadEvent::Finished(result.clone()));
+            return Ok(result);
+        }
+        let file = OpenOptions::new().write(true).open(&config.output)?;
+        let transfer = Arc::new(Transfer {
+            config,
+            segments,
+            events,
+            meta_path,
+            writer: Mutex::new(Writer {
+                file,
+                meta: QMeta { total, written },
+                written: resumed,
+                last_save: Instant::now(),
+                last_event: Instant::now(),
+            }),
+            next: AtomicUsize::new(0),
+        });
+        transfer.progress(&transfer.writer.lock().unwrap());
 
-        let worker_count = config.threads.min(segments.len()).min(2048).max(1);
         let mut workers = JoinSet::new();
-        for _ in 0..worker_count {
+        for _ in 0..connections {
             let downloader = self.clone();
-            let config = config.clone();
-            let segments = segments.clone();
-            let file = Arc::clone(&file);
-            let ledger = Arc::clone(&ledger);
-            let last_save = Arc::clone(&last_save);
-            let meta_path = meta_path.clone();
-            let if_range = if_range.clone();
-            let next_segment = Arc::clone(&next_segment);
-            let pause = config.pause.clone();
-            let events = events.clone();
+            let transfer = Arc::clone(&transfer);
+            let if_range = info.if_range.clone();
             workers.spawn(async move {
                 loop {
-                    wait_if_paused(pause.as_ref(), &events, &ledger, &segments).await;
-                    let index = next_segment.fetch_add(1, Ordering::Relaxed);
-                    if index >= segments.len() {
+                    let index = transfer.next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&segment) = transfer.segments.get(index) else {
                         break;
-                    }
-                    let segment = segments[index];
-                    let already = ledger.lock().unwrap()[index];
-                    if already < segment.len() {
+                    };
+                    let offset = transfer.writer.lock().unwrap().meta.written[index];
+                    if offset < segment.len() {
                         downloader
-                            .fetch_segment(
-                                &config,
-                                segment,
-                                already,
-                                ranged,
-                                if_range.as_deref(),
-                                &file,
-                                &ledger,
-                                &last_save,
-                                &meta_path,
-                                &segments,
-                                &events,
-                                pause.as_ref(),
-                            )
+                            .fetch_segment(&transfer, segment, offset, ranged, if_range.as_deref())
                             .await?;
                     }
                 }
@@ -153,64 +232,40 @@ impl Downloader {
             });
         }
         let mut failure = None;
-        while let Some(result) = workers.join_next().await {
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    failure = Some(error);
-                    workers.abort_all();
-                    break;
-                }
-                Err(error) => {
-                    failure = Some(anyhow!("下载 worker 崩溃: {error}"));
-                    workers.abort_all();
-                    break;
-                }
+        while let Some(worker) = workers.join_next().await {
+            match worker {
+                Ok(Ok(())) => continue,
+                Ok(Err(error)) => failure = Some(error),
+                Err(error) => failure = Some(anyhow!("分片任务中断：{error}")),
             }
+            // 先等所有分片停止写入，再保存最终断点并让下一个文件使用任务名额。
+            workers.shutdown().await;
+            break;
         }
-        let final_meta = QMeta {
-            total: probe_result.total,
-            written: ledger.lock().unwrap().clone(),
-        };
-        qmeta::save(&meta_path, &final_meta, &segments)?;
-        if let Some(error) = failure {
-            return Err(error);
+        let writer = transfer.writer.lock().unwrap();
+        transfer.progress(&writer);
+        if failure.is_some() || writer.written != total {
+            qmeta::save(&transfer.meta_path, &writer.meta, &transfer.segments)?;
+            return Err(failure.unwrap_or_else(|| anyhow!("下载结束但仍有未完成分片")));
         }
-        if final_meta
-            .written
-            .iter()
-            .zip(&segments)
-            .any(|(value, segment)| *value != segment.len())
-        {
-            return Err(anyhow!("下载结束但仍有未完成分片"));
-        }
-        fs::remove_file(&meta_path).ok();
-        let result = DownloadResult {
-            output: config.output,
-            total: probe_result.total,
-            segments: segments.len(),
-        };
-        let _ = events.send(DownloadEvent::Finished(result.clone()));
+        fs::remove_file(&transfer.meta_path).ok();
+        let _ = transfer
+            .events
+            .send(DownloadEvent::Finished(result.clone()));
         Ok(result)
     }
 
-    /// 下载一个分片，遇到短体或瞬时错误时指数退避并从当前断点重试。
     async fn fetch_segment(
         &self,
-        config: &DownloadConfig,
+        transfer: &Transfer,
         segment: Segment,
         mut offset: u64,
         ranged: bool,
         if_range: Option<&str>,
-        file: &Arc<Mutex<File>>,
-        ledger: &Arc<Mutex<Vec<u64>>>,
-        last_save: &Arc<Mutex<Instant>>,
-        meta_path: &Path,
-        segments: &[Segment],
-        events: &mpsc::UnboundedSender<DownloadEvent>,
-        pause: Option<&Arc<AtomicBool>>,
     ) -> Result<()> {
-        for attempt in 0..8u32 {
+        let config = &transfer.config;
+        for attempt in 0..=MAX_RETRIES {
+            transfer.wait_if_paused().await;
             let mut request = self.client.get(&config.url);
             if ranged {
                 request = request.header(
@@ -218,110 +273,91 @@ impl Downloader {
                     format!("bytes={}-{}", segment.start + offset, segment.end),
                 );
             }
-            request = apply_headers(request, config.cookie.as_deref(), if_range);
-            let response = request.send().await;
-            let response = match response {
-                Ok(response) => response,
-                Err(_error) if attempt < 7 => {
-                    sleep(backoff(attempt)).await;
-                    continue;
+            let request = apply_headers(request, config.cookie.as_deref(), if_range);
+            let reason = match request.send().await {
+                Err(error) => network_reason(&error).into(),
+                Ok(response) if ranged && response.status() != StatusCode::PARTIAL_CONTENT => {
+                    format!(
+                        "HTTP {}，服务器未返回请求的分片",
+                        response.status().as_u16()
+                    )
                 }
-                Err(error) => return Err(error).context("分片请求失败"),
+                Ok(response) if !ranged && response.status() != StatusCode::OK => {
+                    format!("HTTP {}", response.status().as_u16())
+                }
+                Ok(mut response) => {
+                    if ranged {
+                        let value = response
+                            .headers()
+                            .get(header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .context("分片缺少 Content-Range")?;
+                        let (start, end) = parse_worker_range(value)?;
+                        ensure!(
+                            start == segment.start + offset && start <= end && end <= segment.end,
+                            "分片 {} 响应范围错误",
+                            segment.index + 1
+                        );
+                    }
+                    loop {
+                        transfer.wait_if_paused().await;
+                        match response.chunk().await {
+                            Ok(Some(chunk)) => {
+                                if chunk.is_empty() {
+                                    continue;
+                                }
+                                transfer.wait_if_paused().await;
+                                transfer.write_chunk(segment, offset, &chunk)?;
+                                offset += chunk.len() as u64;
+                                if offset == segment.len() {
+                                    return Ok(());
+                                }
+                            }
+                            Ok(None) => break "响应数据不完整".into(),
+                            Err(error) => break network_reason(&error).into(),
+                        }
+                    }
+                }
             };
-            if ranged {
-                if response.status() != StatusCode::PARTIAL_CONTENT {
-                    if attempt < 7 {
-                        sleep(backoff(attempt)).await;
-                        continue;
-                    }
-                    return Err(anyhow!(
-                        "分片 {} 返回 {}，未返回 206",
-                        segment.index,
-                        response.status()
-                    ));
-                }
-                let value = response
-                    .headers()
-                    .get(header::CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| anyhow!("分片缺少 Content-Range"))?;
-                let (start, _) = parse_worker_range(value)?;
-                if start != segment.start + offset {
-                    return Err(anyhow!("分片 {} 的响应起点错误", segment.index));
-                }
-            } else if response.status() != StatusCode::OK {
-                return Err(anyhow!("单线程下载返回 {}", response.status()));
+            if attempt == MAX_RETRIES {
+                bail!(
+                    "分片 {} 在重试 {MAX_RETRIES} 次后仍失败：{reason}",
+                    segment.index + 1
+                );
             }
-            let mut response = response;
-            while let Some(chunk) = response.chunk().await? {
-                if chunk.is_empty() {
-                    continue;
-                }
-                let position = segment.start + offset;
-                {
-                    let mut output = file.lock().unwrap();
-                    output.seek(SeekFrom::Start(position))?;
-                    output.write_all(&chunk)?;
-                }
-                offset += chunk.len() as u64;
-                {
-                    ledger.lock().unwrap()[segment.index] = offset;
-                }
-                let total_written = ledger.lock().unwrap().iter().sum::<u64>();
-                let _ = events.send(DownloadEvent::Progress {
-                    written: total_written,
-                    total: segments.last().map(|s| s.end + 1).unwrap_or(0),
-                    state: "running".into(),
-                });
-                {
-                    let mut save_clock = last_save.lock().unwrap();
-                    if save_clock.elapsed() >= Duration::from_secs(1) {
-                        let snapshot = QMeta {
-                            total: segments.last().map(|s| s.end + 1).unwrap_or(0),
-                            written: ledger.lock().unwrap().clone(),
-                        };
-                        qmeta::save(meta_path, &snapshot, segments)?;
-                        *save_clock = Instant::now();
-                    }
-                }
-                wait_if_paused(pause, events, ledger, segments).await;
+            // 服务器不支持 Range 时只能从头获取，不能把新的完整响应接在旧数据后。
+            if !ranged && offset > 0 {
+                let mut writer = transfer.writer.lock().unwrap();
+                writer.meta.written[0] = 0;
+                writer.written = 0;
+                transfer.progress(&writer);
+                offset = 0;
             }
-            if offset == segment.len() {
-                return Ok(());
-            }
-            if attempt < 7 {
-                sleep(backoff(attempt)).await;
-            } else {
-                return Err(anyhow!("分片 {} 响应体过短", segment.index));
-            }
+            let wait = backoff(attempt);
+            let _ = transfer.events.send(DownloadEvent::Retry {
+                segment: segment.index + 1,
+                retry: attempt + 1,
+                max_retries: MAX_RETRIES,
+                wait,
+                reason,
+            });
+            sleep(wait).await;
         }
-        unreachable!("retry loop returns on every branch")
+        unreachable!("重试次数耗尽时已经返回错误")
     }
 }
 
-async fn wait_if_paused(
-    pause: Option<&Arc<AtomicBool>>,
-    events: &mpsc::UnboundedSender<DownloadEvent>,
-    ledger: &Arc<Mutex<Vec<u64>>>,
-    segments: &[Segment],
-) {
-    let Some(pause) = pause else { return };
-    if !pause.load(Ordering::Relaxed) {
-        return;
-    }
-    let written = ledger.lock().unwrap().iter().sum::<u64>();
-    let total = segments.last().map(|segment| segment.end + 1).unwrap_or(0);
-    let _ = events.send(DownloadEvent::Progress {
-        written,
-        total,
-        state: "paused".into(),
-    });
-    while pause.load(Ordering::Relaxed) {
-        sleep(Duration::from_millis(250)).await;
+// reqwest 的完整错误可能包含签名链接，下载日志只使用分类后的原因。
+fn network_reason(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "连接或读取超时"
+    } else if error.is_connect() {
+        "无法连接下载服务器"
+    } else {
+        "网络传输中断"
     }
 }
 
-/// 为请求补充夸克 CDN 需要的来源和 Cookie 头。
 fn apply_headers(
     mut request: reqwest::RequestBuilder,
     cookie: Option<&str>,
@@ -339,41 +375,29 @@ fn apply_headers(
     request
 }
 
-/// 计算带上限的指数退避时长。
 fn backoff(attempt: u32) -> Duration {
     Duration::from_millis((150u64.saturating_mul(1u64 << attempt.min(6))).min(5_000))
 }
 
-/// 确保目标文件的父目录已经存在。
-fn prepare_parent(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
-/// 计算与目标文件同名的断点元数据路径。
 fn qmeta_path(output: &Path) -> PathBuf {
     PathBuf::from(format!("{}.qmeta", output.display()))
 }
 
-/// 读取可复用的断点，否则清空旧目标并从零开始。
 fn load_or_reset(
     output: &Path,
     meta_path: &Path,
     total: u64,
     segments: &[Segment],
+    ranged: bool,
 ) -> Result<Vec<u64>> {
-    if let Ok(meta) = qmeta::load(meta_path, segments) {
-        if meta.total == total {
-            return Ok(meta.written);
-        }
+    if ranged
+        && fs::metadata(output).is_ok_and(|file| file.len() == total)
+        && let Ok(meta) = qmeta::load(meta_path, segments)
+        && meta.total == total
+    {
+        return Ok(meta.written);
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(output)?;
+    let file = File::create(output)?;
     file.set_len(total)?;
     Ok(vec![0; segments.len()])
 }

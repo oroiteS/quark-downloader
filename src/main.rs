@@ -11,6 +11,7 @@ use anyhow::{Result, anyhow};
 use feiwu::{
     DownloadConfig, DownloadEvent, Downloader,
     qrlogin::{QrLogin, QrState, default_cookie_path, load_cookie, save_cookie},
+    run_log::{LogLine, event_message},
 };
 use std::path::PathBuf;
 
@@ -187,6 +188,10 @@ async fn run_download(
             .await
     });
     while let Some(event) = receiver.recv().await {
+        if let Some((level, message)) = event_message(&event) {
+            eprintln!("{}", LogLine::new(level, &message).text);
+            continue;
+        }
         match event {
             DownloadEvent::Progress {
                 written,
@@ -205,6 +210,7 @@ async fn run_download(
                 result.output.display(),
                 result.segments
             ),
+            DownloadEvent::Planned { .. } | DownloadEvent::Retry { .. } => {}
         }
     }
     task.await??;

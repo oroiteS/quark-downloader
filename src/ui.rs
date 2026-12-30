@@ -6,6 +6,7 @@
 mod account;
 mod downloads;
 mod files;
+mod tasks;
 mod theme;
 
 use account::LoginSnapshot;
@@ -13,21 +14,22 @@ use anyhow::{Context as AnyhowContext, Result as AnyResult};
 use downloads::DownloadBatch;
 use feiwu::cloud::{self, Cloud, File, Source};
 use feiwu::{
-    DownloadConfig, DownloadEvent, Downloader,
     file_order::NameOrder,
     qrlogin::{
         AccountInfo, QrLogin, QrState, default_cookie_path, fetch_account_info, fetch_capacity,
         load_cookie, save_cookie,
     },
+    queue::{DownloadState as Snapshot, Limits, Phase, TASK_CHOICES},
+    run_log::{Level, format_bytes},
 };
 use files::Browser;
 use gpui::{
     App, Application, AssetSource, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
     Image, ImageFormat, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, PathPromptOptions, Pixels, Point, ShapedLine, SharedString, Style,
-    TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowOptions, actions, div,
-    fill, img, prelude::*, px, relative, rgb, size,
+    MouseUpEvent, PaintQuad, PathPromptOptions, Pixels, Point, ScrollHandle, ShapedLine,
+    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds,
+    WindowOptions, actions, div, fill, img, prelude::*, px, relative, rgb, size,
 };
 use qrcode::QrCode;
 use std::{
@@ -36,12 +38,9 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use theme::*;
 use unicode_segmentation::UnicodeSegmentation;
@@ -133,7 +132,7 @@ impl ThemeChoice {
 #[derive(Debug, Clone)]
 struct SettingsState {
     theme: ThemeChoice,
-    threads: usize,
+    limits: Limits,
     output_dir: PathBuf,
     name_order: NameOrder,
 }
@@ -142,7 +141,10 @@ impl SettingsState {
     fn load(default_dir: PathBuf, default_threads: usize) -> Self {
         let mut settings = Self {
             theme: ThemeChoice::System,
-            threads: normalize_threads(default_threads),
+            limits: Limits {
+                connections: normalize_threads(default_threads),
+                ..Limits::default()
+            },
             output_dir: default_dir,
             name_order: NameOrder::default(),
         };
@@ -155,7 +157,12 @@ impl SettingsState {
                     "theme" => settings.theme = ThemeChoice::from_str(value),
                     "threads" => {
                         if let Ok(value) = value.parse::<usize>() {
-                            settings.threads = normalize_threads(value);
+                            settings.limits.connections = normalize_threads(value);
+                        }
+                    }
+                    "concurrent_tasks" => {
+                        if let Ok(count) = value.parse::<usize>() {
+                            settings.limits.concurrent_tasks = count;
                         }
                     }
                     "output_dir" if !value.is_empty() => settings.output_dir = value.into(),
@@ -164,6 +171,7 @@ impl SettingsState {
                 }
             }
         }
+        settings.limits = settings.limits.normalized();
         settings
     }
 
@@ -173,9 +181,10 @@ impl SettingsState {
             let _ = fs::create_dir_all(parent);
         }
         let contents = format!(
-            "theme={}\nthreads={}\noutput_dir={}\nname_order={}\n",
+            "theme={}\nthreads={}\nconcurrent_tasks={}\noutput_dir={}\nname_order={}\n",
             self.theme.as_str(),
-            self.threads,
+            self.limits.connections,
+            self.limits.concurrent_tasks,
             self.output_dir.display(),
             match self.name_order {
                 NameOrder::Ascending => "asc",
@@ -183,26 +192,6 @@ impl SettingsState {
             }
         );
         let _ = fs::write(path, contents);
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct Snapshot {
-    batch_size: usize,
-    completed: usize,
-    failed: usize,
-    output_dir: String,
-    output_file: String,
-    threads: usize,
-    written: u64,
-    total: u64,
-    state: String,
-    logs: Vec<String>,
-}
-
-impl Snapshot {
-    fn active(&self) -> bool {
-        matches!(self.state.as_str(), "正在整理文件…" | "下载中" | "已暂停")
     }
 }
 
@@ -862,7 +851,9 @@ struct DownloaderView {
     thread_menu_open: bool,
     confirm_clear: bool,
     home_tab: HomeTab,
-    pause_flag: Arc<AtomicBool>,
+    logs_copied_at: Option<Instant>,
+    log_scroll: ScrollHandle,
+    seen_logs: u64,
     output_dir: String,
     url_input: Entity<TextInput>,
 }
@@ -873,7 +864,6 @@ impl DownloaderView {
         login: Arc<Mutex<LoginSnapshot>>,
         history: Arc<Mutex<Vec<HistoryItem>>>,
         code_input: Entity<TextInput>,
-        pause_flag: Arc<AtomicBool>,
         settings: SettingsState,
         url_input: Entity<TextInput>,
     ) -> Self {
@@ -892,7 +882,9 @@ impl DownloaderView {
             thread_menu_open: false,
             confirm_clear: false,
             home_tab: HomeTab::Share,
-            pause_flag,
+            logs_copied_at: None,
+            log_scroll: ScrollHandle::new(),
+            seen_logs: 0,
             url_input,
         }
     }
@@ -954,22 +946,12 @@ impl DownloaderView {
     }
 
     fn pause_download(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let mut snapshot = self.snapshot.lock().unwrap();
-        if snapshot.state == "下载中" {
-            self.pause_flag.store(true, Ordering::Relaxed);
-            snapshot.state = "已暂停".into();
-            snapshot.logs.push("下载已暂停".into());
-        }
+        self.snapshot.lock().unwrap().set_paused(true);
         cx.notify();
     }
 
     fn resume_download(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let mut snapshot = self.snapshot.lock().unwrap();
-        if snapshot.state == "已暂停" {
-            self.pause_flag.store(false, Ordering::Relaxed);
-            snapshot.state = "下载中".into();
-            snapshot.logs.push("下载已继续".into());
-        }
+        self.snapshot.lock().unwrap().set_paused(false);
         cx.notify();
     }
 
@@ -979,31 +961,21 @@ impl DownloaderView {
         history.retain(|item| item.status != "已完成");
         save_history(&history);
         drop(history);
-        let mut snapshot = self.snapshot.lock().unwrap();
-        if snapshot.state == "已完成" {
-            snapshot.output_file.clear();
-            snapshot.batch_size = 0;
-            snapshot.completed = 0;
-            snapshot.failed = 0;
-            snapshot.written = 0;
-            snapshot.total = 0;
-            snapshot.state.clear();
-        }
-        snapshot.logs.push("已清空完成记录".into());
+        self.snapshot.lock().unwrap().clear_completed();
         cx.notify();
     }
 
     fn open_download_dir(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         let mut snapshot = self.snapshot.lock().unwrap();
-        let dir = if snapshot.output_file.is_empty() {
+        let dir = if snapshot.output_dir.as_os_str().is_empty() {
             self.settings.output_dir.clone()
         } else {
-            PathBuf::from(&snapshot.output_dir)
+            snapshot.output_dir.clone()
         };
         open_path(&dir);
         snapshot
             .logs
-            .push(format!("打开下载目录：{}", dir.display()));
+            .push(Level::Info, format!("打开下载目录：{}", dir.display()));
         cx.notify();
     }
 
@@ -1025,9 +997,13 @@ impl DownloaderView {
         cx.notify();
     }
 
-    fn select_threads(&mut self, value: usize, cx: &mut Context<Self>) {
-        self.settings.threads = value;
+    fn update_limits(&mut self, limits: Limits, cx: &mut Context<Self>) {
+        self.settings.limits = limits.normalized();
         self.settings.save();
+        self.snapshot
+            .lock()
+            .unwrap()
+            .set_limits(self.settings.limits);
         self.thread_menu_open = false;
         cx.notify();
     }
@@ -1199,248 +1175,6 @@ impl Render for DownloaderView {
 }
 
 impl DownloaderView {
-    fn render_tasks(&self, snapshot: &Snapshot, p: &Palette, cx: &mut Context<Self>) -> gpui::Div {
-        let failed = snapshot.state.starts_with("错误");
-        let color = if failed {
-            p.danger
-        } else if snapshot.state == "已完成" {
-            p.success
-        } else if matches!(snapshot.state.as_str(), "已暂停" | "部分完成") {
-            p.accent
-        } else {
-            p.text
-        };
-        let progress = if snapshot.total == 0 {
-            0.
-        } else {
-            (snapshot.written as f32 / snapshot.total as f32).clamp(0., 1.)
-        };
-        let mut commands = div().flex().flex_wrap().items_center().gap_2();
-        if snapshot.state == "已暂停" {
-            commands = commands.child(
-                primary("resume-download", "继续下载", p)
-                    .on_click(cx.listener(Self::resume_download)),
-            );
-        } else if snapshot.state == "下载中" {
-            commands = commands.child(
-                button("pause-download", "暂停下载", p).on_click(cx.listener(Self::pause_download)),
-            );
-        }
-        commands = commands
-            .child(
-                button("open-download-dir", "打开下载文件夹", p)
-                    .on_click(cx.listener(Self::open_download_dir)),
-            )
-            .child(button("task-history", "下载记录", p).on_click(cx.listener(Self::show_history)));
-        if !self.history.lock().unwrap().is_empty() {
-            commands =
-                if self.confirm_clear {
-                    commands
-                        .child(button("cancel-clear", "取消", p).on_click(cx.listener(
-                            |view, _, _, cx| {
-                                view.confirm_clear = false;
-                                cx.notify();
-                            },
-                        )))
-                        .child(
-                            button("confirm-clear", "确认清空记录", p)
-                                .text_color(p.danger)
-                                .on_click(cx.listener(Self::clear_completed)),
-                        )
-                } else {
-                    commands.child(button("clear-completed", "清空已完成", p).on_click(
-                        cx.listener(|view, _, _, cx| {
-                            view.confirm_clear = true;
-                            cx.notify();
-                        }),
-                    ))
-                };
-        }
-        let content = if snapshot.output_file.is_empty() {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .h(px(260.))
-                .child(icon("download", p.muted, 42.))
-                .child(div().text_color(color).child(if snapshot.state.is_empty() {
-                    "暂无下载任务".to_owned()
-                } else {
-                    snapshot.state.clone()
-                }))
-                .when(!snapshot.active(), |el| {
-                    el.child(
-                        primary("task-home", "选择文件", p).on_click(cx.listener(Self::show_home)),
-                    )
-                })
-        } else {
-            let path = Path::new(&snapshot.output_file);
-            let filename = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .py(px(16.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(icon("file", p.muted, 24.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_lg()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(filename),
-                        )
-                        .child(div().text_sm().text_color(color).child(if failed {
-                            "下载失败".into()
-                        } else {
-                            snapshot.state.clone()
-                        })),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(7.))
-                        .bg(p.surface_alt)
-                        .rounded_full()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(progress))
-                                .rounded_full()
-                                .bg(p.accent),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .child(if snapshot.total == 0 {
-                            if failed {
-                                "文件大小未知"
-                            } else {
-                                "正在确认文件大小"
-                            }
-                            .to_owned()
-                        } else {
-                            format!(
-                                "{} / {}",
-                                format_bytes(snapshot.written),
-                                format_bytes(snapshot.total)
-                            )
-                        })
-                        .child(format!("{:.1}%", progress * 100.)),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .truncate()
-                        .child(format!("保存到  {}", snapshot.output_dir)),
-                )
-                .when(failed, |el| {
-                    el.child(
-                        div()
-                            .text_sm()
-                            .text_color(p.danger)
-                            .child(snapshot.state.clone()),
-                    )
-                })
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .p(px(32.))
-            .child(heading("任务"))
-            .child(commands)
-            .when(self.confirm_clear, |el| {
-                el.child(
-                    div()
-                        .text_color(p.muted)
-                        .text_sm()
-                        .child("清空后，已下载的文件仍会保留在电脑上。"),
-                )
-            })
-            .when(snapshot.batch_size > 1, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .text_sm()
-                        .child(format!(
-                            "共 {} 项，已完成 {} 项",
-                            snapshot.batch_size, snapshot.completed
-                        ))
-                        .when(snapshot.failed > 0, |el| {
-                            el.child(
-                                div()
-                                    .text_color(p.danger)
-                                    .child(format!("{} 项失败，请查看下方记录", snapshot.failed)),
-                            )
-                        }),
-                )
-            })
-            .child(content)
-            .when(!snapshot.logs.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .justify_between()
-                                .items_center()
-                                .text_sm()
-                                .child("运行日志")
-                                .child(
-                                    div()
-                                        .text_color(p.muted)
-                                        .text_xs()
-                                        .child(format!("并发数  {}", snapshot.threads)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .h(px(176.))
-                                .w_full()
-                                .id("logs-scroll")
-                                .p(px(14.))
-                                .rounded_lg()
-                                .bg(p.surface)
-                                .border_1()
-                                .border_color(p.border)
-                                .overflow_scroll()
-                                .text_xs()
-                                .text_color(p.muted)
-                                .children(
-                                    snapshot
-                                        .logs
-                                        .iter()
-                                        .rev()
-                                        .map(|line| div().py(px(2.)).child(line.clone())),
-                                ),
-                        ),
-                )
-            })
-    }
-
     fn render_history(&self, history: &[HistoryItem], p: &Palette) -> gpui::Div {
         let page = div()
             .flex()
@@ -1520,15 +1254,25 @@ impl DownloaderView {
                 .flex_wrap()
                 .gap_2()
                 .children(THREAD_CHOICES.iter().map(|value| {
-                    let selected = *value == self.settings.threads;
+                    let selected = *value == self.settings.limits.connections;
                     let value = *value;
                     let choice = control(("thread-choice", value), palette)
+                        .px(px(9.))
+                        .h(px(34.))
+                        .min_w(px(40.))
+                        .justify_center()
                         .when(selected, |el| {
                             el.bg(palette.accent_soft).text_color(palette.accent)
                         })
-                        .on_click(
-                            cx.listener(move |view, _, _, cx| view.select_threads(value, cx)),
-                        );
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.update_limits(
+                                Limits {
+                                    connections: value,
+                                    ..view.settings.limits
+                                },
+                                cx,
+                            )
+                        }));
                     choice.child(value.to_string())
                 }))
         } else {
@@ -1580,6 +1324,64 @@ impl DownloaderView {
                 ])),
             )
             .child(
+                settings_section("下载与网络", palette)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(setting_label(
+                                "单文件并发连接数",
+                                "每个文件最多使用多少路连接。新开始的文件生效。",
+                                palette,
+                            ))
+                            .child(
+                                control("thread-select", palette)
+                                    .w(px(196.))
+                                    .justify_between()
+                                    .bg(palette.surface_alt)
+                                    .on_click(cx.listener(Self::toggle_thread_menu))
+                                    .child(format!("{} 路", self.settings.limits.connections))
+                                    .child(icon("menu", palette.muted, 16.)),
+                            ),
+                    )
+                    .when(self.thread_menu_open, |el| el.child(thread_choices))
+                    .child(div().h(px(1.)).w_full().bg(palette.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(setting_label(
+                                "同时下载任务数",
+                                "一次下载几个文件。其余文件会自动排队。",
+                                palette,
+                            ))
+                            .child(div().flex().gap_2().children(TASK_CHOICES.map(|count| {
+                                let selected = count == self.settings.limits.concurrent_tasks;
+                                control(("task-limit", count), palette)
+                                    .w(px(60.))
+                                    .justify_center()
+                                    .bg(palette.surface_alt)
+                                    .when(selected, |el| {
+                                        el.bg(palette.accent_soft)
+                                            .border_color(palette.accent)
+                                            .text_color(palette.accent)
+                                    })
+                                    .child(format!("{count} 个"))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.update_limits(
+                                            Limits {
+                                                concurrent_tasks: count,
+                                                ..view.settings.limits
+                                            },
+                                            cx,
+                                        )
+                                    }))
+                            }))),
+                    ),
+            )
+            .child(
                 settings_section("下载文件夹", palette).child(
                     div()
                         .flex()
@@ -1603,24 +1405,23 @@ impl DownloaderView {
                         ),
                 ),
             )
-            .child(
-                settings_section("并发数", palette)
-                    .child(
-                        control("thread-select", palette)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(12.))
-                            .py(px(10.))
-                            .rounded_md()
-                            .bg(palette.surface_alt)
-                            .on_click(cx.listener(Self::toggle_thread_menu))
-                            .child(format!("{} 路", self.settings.threads))
-                            .child(icon("menu", palette.muted, 16.)),
-                    )
-                    .child(thread_choices),
-            )
     }
+}
+
+fn setting_label(title: &'static str, description: &'static str, p: &Palette) -> gpui::Div {
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(div().text_xs().text_color(p.muted).child(description))
 }
 
 fn settings_section(title: &str, palette: &Palette) -> gpui::Div {
@@ -1863,21 +1664,6 @@ fn filename_from_url(value: &str) -> String {
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit = 0usize;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{} {}", bytes, UNITS[unit])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 /// 启动 GPUI 窗口。第二个参数表示默认下载文件夹。
 pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
     let initial_url = url.unwrap_or_default();
@@ -1886,24 +1672,21 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
     let is_share = url::Url::parse(&initial_url)
         .is_ok_and(|url| url.host_str() == Some("pan.quark.cn") && url.path().starts_with("/s/"));
     let auto_download = !initial_url.is_empty() && !is_share;
-    let shared = Arc::new(Mutex::new(Snapshot::default()));
+    let mut initial_snapshot = Snapshot::default();
+    initial_snapshot.set_limits(settings.limits);
+    let shared = Arc::new(Mutex::new(initial_snapshot));
     let login_shared = LoginSnapshot::restore();
     let history = Arc::new(Mutex::new(load_history()));
-    let pause_flag = Arc::new(AtomicBool::new(false));
     if auto_download {
         DownloadBatch {
             source: Source::Direct(initial_url.clone()),
             entries: vec![File::direct(filename_from_url(&initial_url))],
             name_order: settings.name_order,
             output_dir: settings.output_dir.clone(),
-            threads: settings.threads,
+            limits: settings.limits,
             cookie: login_shared.lock().unwrap().cookie.clone(),
         }
-        .start(
-            Arc::clone(&shared),
-            Arc::clone(&history),
-            Arc::clone(&pause_flag),
-        );
+        .start(Arc::clone(&shared), Arc::clone(&history));
     }
 
     Application::new()
@@ -1951,7 +1734,6 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
                             Arc::clone(&login_shared),
                             Arc::clone(&history),
                             code_input,
-                            Arc::clone(&pause_flag),
                             settings.clone(),
                             url_input,
                         )
