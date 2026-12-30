@@ -4,12 +4,12 @@
 //! 脚本和拖拽启动。扫码登录协议在 `feiwu login` 命令中提供终端二维码。
 
 use feiwu::{
-    DownloadConfig, DownloadEvent, Downloader,
     qrlogin::{default_cookie_path, load_cookie},
+    DownloadConfig, DownloadEvent, Downloader,
 };
 use gpui::{
-    App, Application, Bounds, ClickEvent, Context, FocusHandle, KeyDownEvent, MouseButton, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    actions, div, prelude::*, px, rgb, size, App, Application, Bounds, ClickEvent, Context,
+    FocusHandle, KeyBinding, KeyDownEvent, MouseButton, Window, WindowBounds, WindowOptions,
 };
 use std::{
     path::PathBuf,
@@ -17,6 +17,8 @@ use std::{
     thread,
     time::Duration,
 };
+
+actions!(feiwu_input, [Paste]);
 
 #[derive(Debug, Default, Clone)]
 struct Snapshot {
@@ -81,6 +83,28 @@ impl DownloaderView {
         edit_text(&mut self.threads, event);
         self.threads.retain(|character| character.is_ascii_digit());
         cx.notify();
+    }
+
+    fn paste_url(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.url.push_str(&text.replace('\n', " "));
+            cx.notify();
+        }
+    }
+
+    fn paste_output(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.output.push_str(&text.replace('\n', " "));
+            cx.notify();
+        }
+    }
+
+    fn paste_threads(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.threads.push_str(&text);
+            self.threads.retain(|character| character.is_ascii_digit());
+            cx.notify();
+        }
     }
 
     fn start_download(
@@ -157,6 +181,7 @@ impl Render for DownloaderView {
                 "粘贴分享直链或文件直链",
                 url_focus,
                 cx.listener(Self::on_url_key),
+                cx.listener(Self::paste_url),
             ))
             .child(div().text_sm().child("输出路径"))
             .child(input_box(
@@ -165,6 +190,7 @@ impl Render for DownloaderView {
                 "download.bin",
                 output_focus,
                 cx.listener(Self::on_output_key),
+                cx.listener(Self::paste_output),
             ))
             .child(div().text_sm().child("并发数"))
             .child(input_box(
@@ -173,6 +199,7 @@ impl Render for DownloaderView {
                 "32",
                 threads_focus,
                 cx.listener(Self::on_threads_key),
+                cx.listener(Self::paste_threads),
             ))
             .child(
                 div()
@@ -223,6 +250,7 @@ fn input_box(
     placeholder: &str,
     focus: FocusHandle,
     key_listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+    paste_listener: impl Fn(&Paste, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let text = if value.is_empty() {
         placeholder.to_owned()
@@ -236,6 +264,7 @@ fn input_box(
     };
     div()
         .id(id)
+        .key_context("feiwu-input")
         .track_focus(&focus)
         .w_full()
         .h(px(36.))
@@ -245,6 +274,7 @@ fn input_box(
         .text_color(color)
         .on_mouse_down(MouseButton::Left, move |_, window, _| window.focus(&focus))
         .on_key_down(key_listener)
+        .on_action(paste_listener)
         .child(text)
 }
 
@@ -346,6 +376,10 @@ pub fn run(url: Option<String>, output: Option<PathBuf>, threads: usize) {
     }
 
     Application::new().run(move |cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("cmd-v", Paste, Some("feiwu-input")),
+            KeyBinding::new("ctrl-v", Paste, Some("feiwu-input")),
+        ]);
         let bounds = Bounds::centered(None, size(px(720.), px(520.)), cx);
         cx.open_window(
             WindowOptions {
@@ -363,14 +397,12 @@ pub fn run(url: Option<String>, output: Option<PathBuf>, threads: usize) {
                     )
                 });
                 let weak = view.downgrade();
-                cx.spawn(async move |cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(250))
-                            .await;
-                        if weak.update(cx, |_, cx| cx.notify()).is_err() {
-                            break;
-                        }
+                cx.spawn(async move |cx| loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    if weak.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
                     }
                 })
                 .detach();
