@@ -185,7 +185,7 @@ fn apply_headers(mut request: reqwest::RequestBuilder, cookie: Option<&str>, if_
 
 /// 计算带上限的指数退避时长。
 fn backoff(attempt: u32) -> Duration {
-    Duration::from_millis((150u64.saturating_mul(1u64 << attempt.min(5))).min(5_000))
+    Duration::from_millis((150u64.saturating_mul(1u64 << attempt.min(6))).min(5_000))
 }
 
 /// 确保目标文件的父目录已经存在。
