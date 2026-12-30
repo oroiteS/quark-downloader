@@ -2492,6 +2492,7 @@ fn avatar_image(source: Option<&str>, size: f32) -> impl IntoElement {
         Some(source) => img(source.to_owned()),
         None => img(app_icon()),
     };
+    image = image.with_loading(move || img(app_icon()).size(px(size)).into_any_element());
     image = image.with_fallback(move || img(app_icon()).size(px(size)).into_any_element());
     image.size(px(size))
 }
