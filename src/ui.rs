@@ -736,7 +736,7 @@ impl gpui::Element for TextElement {
         let run = TextRun {
             len: display_text.len(),
             font: style.font(),
-            color: text_color,
+            color: text_color.into(),
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -2492,7 +2492,7 @@ fn avatar_image(source: Option<&str>, size: f32) -> impl IntoElement {
         Some(source) => img(source.to_owned()),
         None => img(app_icon()),
     };
-    image = image.with_fallback(move || img(app_icon()).size(px(size)));
+    image = image.with_fallback(move || img(app_icon()).size(px(size)).into_any_element());
     image.size(px(size))
 }
 
