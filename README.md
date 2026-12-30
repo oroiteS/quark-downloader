@@ -10,6 +10,8 @@ Rust 项目禁止在本地编译，核心测试和三平台桌面打包统一由
 
 推送 `refactor/rust-gpui` 后，Actions 会上传 `feiwu-macos`、`feiwu-windows-x86_64`、`feiwu-linux-x86_64` 三个 GUI 产物，以及 `feiwu-cli-macos`、`feiwu-cli-windows-x86_64`、`feiwu-cli-linux-x86_64` 三个命令行产物。GUI 产物分别包含 DMG、EXE 与 portable.zip、AppImage 与 tar.gz。打 tag `v*` 时同一工作流也会运行，便于后续接入正式 Release。
 
+macOS 包使用临时签名，未接入 Apple Developer ID 和公证。若浏览器或解压工具给应用写入下载隔离标记，可在终端执行 `xattr -dr com.apple.quarantine /path/to/feiwu.app` 后打开。正式分发仍应配置 Developer ID 签名与 notarization。
+
 夸克网盘下载器（Go 实现），基于 [gezi-quark-downloader](https://github.com/huaotem-bot/gezi-quark-downloader) 二次开发。仅支持登录后下载分享链接的文件，不支持下载网盘内文件与获取直链。
 
 ## 安装

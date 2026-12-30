@@ -106,6 +106,8 @@ jobs:
           </dict></plist>
           PLIST
           chmod +x dist/feiwu.app/Contents/MacOS/feiwu
+          codesign --force --deep --sign - dist/feiwu.app
+          codesign --verify --deep --strict --verbose=2 dist/feiwu.app
           hdiutil create -volname Feiwu -srcfolder dist/feiwu.app -ov -format UDZO dist/feiwu-macos.dmg
       - name: Package Windows archive
         if: runner.os == 'Windows'
