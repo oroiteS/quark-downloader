@@ -191,6 +191,16 @@ impl Render for DownloaderView {
         } else {
             rgb(0xfbbf24)
         };
+        let displayed_state = if snapshot.state.is_empty() {
+            "等待开始".to_owned()
+        } else {
+            snapshot.state.clone()
+        };
+        let displayed_output = if snapshot.output.is_empty() {
+            "暂无任务".to_owned()
+        } else {
+            snapshot.output.clone()
+        };
         let active_tab = self.active_tab.clone();
         let url_focus = self.url_focus.clone();
         let output_focus = self.output_focus.clone();
@@ -518,11 +528,7 @@ impl Render for DownloaderView {
                                             .bg(rgb(0x17243b))
                                             .text_color(state_color)
                                             .text_xs()
-                                            .child(if snapshot.state.is_empty() {
-                                                "等待开始"
-                                            } else {
-                                                snapshot.state.as_str()
-                                            }),
+                                            .child(displayed_state.clone()),
                                     ),
                             )
                             .child(
@@ -541,13 +547,7 @@ impl Render for DownloaderView {
                                                     .text_color(rgb(0x7183a3))
                                                     .child("输出文件"),
                                             )
-                                            .child(div().text_lg().child(
-                                                if snapshot.output.is_empty() {
-                                                    "暂无任务"
-                                                } else {
-                                                    snapshot.output.as_str()
-                                                },
-                                            )),
+                                            .child(div().text_lg().child(displayed_output)),
                                     )
                                     .child(
                                         div()
