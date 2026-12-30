@@ -489,12 +489,12 @@ impl Render for DownloaderView {
             _ if logged_in => "容量读取中".to_owned(),
             _ => "登录后显示容量".to_owned(),
         };
-        let login_modal = if login.visible {
+        let login_modal: gpui::Div = if login.visible {
             render_login_modal(&login, &palette, cx)
         } else {
             div()
         };
-        let user_menu = if self.user_menu_open {
+        let user_menu: gpui::Div = if self.user_menu_open {
             render_user_menu(&palette, cx)
         } else {
             div()
@@ -647,7 +647,7 @@ impl DownloaderView {
         snapshot: &Snapshot,
         palette: &Palette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Div {
         let state_color = if snapshot.state.starts_with("错误") {
             palette.danger
         } else if snapshot.state == "已完成" {
@@ -822,7 +822,7 @@ impl DownloaderView {
             )
     }
 
-    fn render_history(&self, history: &[HistoryItem], palette: &Palette) -> impl IntoElement {
+    fn render_history(&self, history: &[HistoryItem], palette: &Palette) -> gpui::Div {
         let records = if history.is_empty() {
             div()
                 .p(px(22.))
@@ -869,7 +869,7 @@ impl DownloaderView {
             .child(records)
     }
 
-    fn render_settings(&mut self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings(&mut self, palette: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         let thread_choices = if self.thread_menu_open {
             div()
                 .flex()
@@ -877,9 +877,8 @@ impl DownloaderView {
                 .gap_2()
                 .children(THREAD_CHOICES.iter().map(|value| {
                     let selected = *value == self.settings.threads;
-                    let id = format!("thread-choice-{value}");
                     let mut choice = div()
-                        .id(id)
+                        .id(("thread-choice", *value))
                         .px(px(14.))
                         .py(px(9.))
                         .rounded_md()
@@ -928,19 +927,19 @@ impl DownloaderView {
                         ThemeChoice::Dark,
                         self.settings.theme,
                         palette,
-                        cx.listener(Self::set_theme_dark),
+                        Box::new(cx.listener(Self::set_theme_dark)),
                     ),
                     theme_choice(
                         ThemeChoice::Light,
                         self.settings.theme,
                         palette,
-                        cx.listener(Self::set_theme_light),
+                        Box::new(cx.listener(Self::set_theme_light)),
                     ),
                     theme_choice(
                         ThemeChoice::System,
                         self.settings.theme,
                         palette,
-                        cx.listener(Self::set_theme_system),
+                        Box::new(cx.listener(Self::set_theme_system)),
                     ),
                 ])),
             )
@@ -1005,10 +1004,15 @@ fn theme_choice(
     value: ThemeChoice,
     selected: ThemeChoice,
     palette: &Palette,
-    listener: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+    listener: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+) -> gpui::Stateful<gpui::Div> {
+    let id = match value {
+        ThemeChoice::Dark => "theme-dark",
+        ThemeChoice::Light => "theme-light",
+        ThemeChoice::System => "theme-system",
+    };
     div()
-        .id(format!("theme-{}", value.as_str()))
+        .id(id)
         .flex_1()
         .px(px(14.))
         .py(px(11.))
@@ -1034,7 +1038,7 @@ fn theme_choice(
         .child(value.label())
 }
 
-fn render_user_menu(palette: &Palette, cx: &mut Context<DownloaderView>) -> impl IntoElement {
+fn render_user_menu(palette: &Palette, cx: &mut Context<DownloaderView>) -> gpui::Div {
     div()
         .absolute()
         .size_full()
@@ -1082,7 +1086,7 @@ fn render_login_modal(
     login: &LoginSnapshot,
     palette: &Palette,
     cx: &mut Context<DownloaderView>,
-) -> impl IntoElement {
+) -> gpui::Div {
     let qr_content = if login.qr.is_empty() {
         "正在准备二维码…".to_owned()
     } else {
@@ -1209,7 +1213,7 @@ fn input_box(
         .child(text)
 }
 
-fn button(id: &'static str, label: &str, palette: &Palette) -> gpui::Div {
+fn button(id: &'static str, label: &str, palette: &Palette) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .px(px(16.))
@@ -1506,9 +1510,10 @@ fn filename_from_url(value: &str) -> String {
         .and_then(|url| {
             url.path_segments()
                 .and_then(|mut segments| segments.next_back())
+                .map(ToOwned::to_owned)
         })
         .filter(|name| !name.is_empty())
-        .unwrap_or("夸克下载文件");
+        .unwrap_or_else(|| "夸克下载文件".to_owned());
     let mut name = candidate.replace('%', "_");
     name = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
     if name == "download" || name == "file" || name.len() > 180 {
