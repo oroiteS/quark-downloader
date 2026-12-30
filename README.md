@@ -4,7 +4,9 @@
 
 当前分支新增了 `src/` 下的 Rust 下载核心和 GPUI 桌面入口。Go/Wails 版本仍保留在仓库中用于行为对照，Rust 版本复现上游的 Range 探测、自适应分片、并发工作窃取、原子 `.qmeta` 断点和短体指数退避。上游没有额外的文件解密步骤，难点集中在调度与落盘一致性。
 
-Rust 桌面程序的参数格式是 `feiwu <直链> <输出文件> [线程数]`。不启用 GUI feature 时也可以运行无界面核心。Rust 项目禁止在本地编译，核心测试和三平台桌面打包统一由 `.github/workflows/rust-release.yml` 执行。
+直接启动 Rust 桌面程序会打开可编辑的 GPUI 窗口，也可以使用 `feiwu <直链> <输出文件> [线程数]` 预填并自动开始下载。Linux 无桌面环境使用 `feiwu login` 可在终端渲染 Unicode 二维码，扫码后自动换取并保存 Cookie，再用 `feiwu download <直链> <输出文件> [线程数]` 下载。Cookie 默认保存到 `~/.config/feiwu/cookie`，可用 `FEIWU_COOKIE_FILE` 或 `--cookie-file` 覆盖。
+
+Rust 项目禁止在本地编译，核心测试和三平台桌面打包统一由 `.github/workflows/rust-release.yml` 执行。Actions 会同时生成 macOS DMG、Windows EXE 与 portable.zip、Linux AppImage、Linux tar.gz，以及 Linux、macOS、Windows 命令行压缩包。
 
 推送 `refactor/rust-gpui` 后，Actions 会上传 Linux 压缩包、macOS `feiwu-macos.dmg` 和 Windows `feiwu-windows-x86_64.zip`。打 tag `v*` 时同一工作流也会运行，便于后续接入正式 Release。
 

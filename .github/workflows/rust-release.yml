@@ -28,6 +28,7 @@ jobs:
     name: desktop-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -50,6 +51,30 @@ jobs:
           mkdir -p dist
           tar -czf dist/feiwu-linux-x86_64.tar.gz -C target/release feiwu
           cp LICENSE dist/LICENSE
+      - name: Package Linux AppImage
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p dist/AppDir/usr/bin dist/AppDir/usr/share/applications dist/AppDir/usr/share/icons/hicolor/512x512/apps
+          cp target/release/feiwu dist/AppDir/usr/bin/feiwu
+          cp assets/icon.png dist/AppDir/usr/share/icons/hicolor/512x512/apps/feiwu.png
+          cat > dist/AppDir/feiwu.desktop <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=飞舞
+          Comment=夸克网盘下载器
+          Exec=feiwu
+          Icon=feiwu
+          Terminal=false
+          Categories=Network;FileTransfer;
+          DESKTOP
+          cp dist/AppDir/feiwu.desktop dist/AppDir/usr/share/applications/feiwu.desktop
+          curl --fail --location --retry 3 \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
+            --output /tmp/appimagetool.AppImage
+          chmod +x /tmp/appimagetool.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool.AppImage dist/AppDir dist/feiwu-linux-x86_64.AppImage
+          rm -rf dist/AppDir
       - name: Package macOS application and DMG
         if: runner.os == 'macOS'
         shell: bash
@@ -80,9 +105,50 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/feiwu.exe dist/feiwu.exe
           Copy-Item LICENSE dist/LICENSE
-          Compress-Archive -Path dist/feiwu.exe,dist/LICENSE -DestinationPath dist/feiwu-windows-x86_64.zip -Force
+          New-Item -ItemType File -Force dist/feiwu.portable | Out-Null
+          Compress-Archive -Path dist/feiwu.exe,dist/LICENSE,dist/feiwu.portable -DestinationPath dist/feiwu-windows-x86_64-portable.zip -Force
       - name: Upload packaged desktop artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: dist/*
+
+  cli:
+    name: cli-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: feiwu-cli-linux-x86_64
+          - os: macos-latest
+            artifact: feiwu-cli-macos
+          - os: windows-latest
+            artifact: feiwu-cli-windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build command-line binary
+        run: cargo build --release --no-default-features
+      - name: Package command-line binary on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/feiwu dist/feiwu-cli
+          cp LICENSE dist/LICENSE
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist feiwu-cli LICENSE
+      - name: Package command-line binary on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/feiwu.exe dist/feiwu-cli.exe
+          Copy-Item LICENSE dist/LICENSE
+          Compress-Archive -Path dist/feiwu-cli.exe,dist/LICENSE -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
+      - name: Upload command-line artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.*

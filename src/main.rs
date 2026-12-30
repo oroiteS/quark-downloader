@@ -1,40 +1,189 @@
-//! 程序入口。默认提供无界面的命令行下载，GitHub Actions 的 `gui` feature 提供 GPUI 桌面窗口。
+//! 飞舞入口。
+//!
+//! 带 `gui` feature 的构建默认打开 GPUI 窗口，同时保留 `login` 和
+//! `download` 子命令，方便 Linux 服务器与无桌面环境使用。未带 GUI feature
+//! 的构建是纯命令行版本。
 
 #[cfg(feature = "gui")]
 mod ui;
 
-/// 启动下载器。GUI 构建从命令行读取参数后打开 GPUI，核心构建直接运行一次下载。
+use anyhow::{Result, anyhow};
+use feiwu::{
+    DownloadConfig, DownloadEvent, Downloader,
+    qrlogin::{QrLogin, QrState, default_cookie_path, load_cookie, save_cookie},
+};
+use std::path::PathBuf;
+
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
-    let url = arguments.get(1).cloned();
-    let output = arguments.get(2).map(std::path::PathBuf::from);
-    let threads = arguments.get(3).and_then(|value| value.parse().ok()).unwrap_or(32usize);
+    let command_mode = arguments.get(1).is_some_and(|value| {
+        matches!(
+            value.as_str(),
+            "login" | "download" | "--help" | "-h" | "--version" | "-V"
+        )
+    });
 
     #[cfg(feature = "gui")]
-    {
+    if !command_mode {
+        let url = arguments.get(1).cloned();
+        let output = arguments.get(2).map(PathBuf::from);
+        let threads = arguments
+            .get(3)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(32usize);
         ui::run(url, output, threads);
         return;
     }
 
-    #[cfg(not(feature = "gui"))]
-    {
-        let Some(url) = url else {
-            eprintln!("用法: feiwu <直链> <输出文件> [线程数]");
-            return;
-        };
-        let output = output.unwrap_or_else(|| std::path::PathBuf::from("download.bin"));
-        let runtime = tokio::runtime::Runtime::new().expect("创建 Tokio runtime 失败");
-        runtime.block_on(async move {
-            let downloader = feiwu::Downloader::new()?;
-            let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let task = tokio::spawn(downloader.run(feiwu::DownloadConfig { url, output, threads, cookie: None }, events));
-            while let Some(event) = receiver.recv().await {
-                if let feiwu::DownloadEvent::Progress { written, total, state } = event {
-                    eprintln!("{state}: {written}/{total}");
-                }
-            }
-            task.await??;
-            Ok(())
-        }).expect("下载失败");
+    let runtime = tokio::runtime::Runtime::new().expect("创建 Tokio runtime 失败");
+    if let Err(error) = runtime.block_on(cli_main(&arguments)) {
+        eprintln!("错误：{error:#}");
+        std::process::exit(1);
     }
+}
+
+async fn cli_main(arguments: &[String]) -> Result<()> {
+    match arguments.get(1).map(String::as_str) {
+        Some("login") => run_login(&arguments[2..]).await,
+        Some("download") => run_download_command(&arguments[2..]).await,
+        Some("--help") | Some("-h") | None => {
+            print_usage();
+            Ok(())
+        }
+        Some("--version") | Some("-V") => {
+            println!("feiwu {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(url) => {
+            let output = arguments
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("download.bin"));
+            let threads = arguments
+                .get(3)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(32usize);
+            run_download(url.to_owned(), output, threads, None).await
+        }
+    }
+}
+
+async fn run_login(arguments: &[String]) -> Result<()> {
+    let cookie_path = parse_cookie_path(arguments)?.unwrap_or_else(default_cookie_path);
+    println!("正在获取夸克扫码二维码…");
+    let mut login = QrLogin::start().await?;
+    println!("\n{}", login.render_terminal()?);
+    println!(
+        "请使用夸克手机客户端扫描二维码。二维码有效期约 5 分钟。\n扫码地址：{}",
+        login.scan_url()
+    );
+
+    loop {
+        QrLogin::wait_poll_interval().await;
+        let poll = login.poll().await?;
+        match poll.state {
+            QrState::Waiting => eprint!("\r等待扫描…"),
+            QrState::Scanned => eprint!("\r已扫描，请在手机上确认…"),
+            QrState::GotTicket => {
+                let ticket = poll
+                    .ticket
+                    .ok_or_else(|| anyhow!("扫码成功但没有 service_ticket"))?;
+                eprintln!("\n正在换取登录 Cookie…");
+                let cookie = login.exchange_cookie(&ticket).await?;
+                save_cookie(&cookie_path, &cookie)?;
+                println!("登录成功，Cookie 已保存到 {}", cookie_path.display());
+                return Ok(());
+            }
+            QrState::Invalid => return Err(anyhow!("二维码已失效，请重新运行 feiwu login")),
+            QrState::Expired => return Err(anyhow!("二维码已过期，请重新运行 feiwu login")),
+            QrState::Timeout => return Err(anyhow!("扫码登录超时，请重新运行 feiwu login")),
+        }
+    }
+}
+
+async fn run_download_command(arguments: &[String]) -> Result<()> {
+    let Some(url) = arguments.first().filter(|value| !value.starts_with('-')) else {
+        print_usage();
+        return Ok(());
+    };
+    let Some(output) = arguments.get(1).filter(|value| !value.starts_with('-')) else {
+        return Err(anyhow!("download 需要输出路径"));
+    };
+    let threads = arguments
+        .get(2)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(32usize);
+    let cookie_path = parse_cookie_path(arguments.get(3..).unwrap_or(&[]))?;
+    run_download(url.clone(), PathBuf::from(output), threads, cookie_path).await
+}
+
+async fn run_download(
+    url: String,
+    output: PathBuf,
+    threads: usize,
+    cookie_path: Option<PathBuf>,
+) -> Result<()> {
+    let cookie = match cookie_path {
+        Some(path) => load_cookie(&path)?,
+        None => load_cookie(&default_cookie_path())?.or_else(|| std::env::var("FEIWU_COOKIE").ok()),
+    };
+    let downloader = Downloader::new()?;
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(downloader.run(
+        DownloadConfig {
+            url,
+            output,
+            threads,
+            cookie,
+        },
+        sender,
+    ));
+    while let Some(event) = receiver.recv().await {
+        match event {
+            DownloadEvent::Progress {
+                written,
+                total,
+                state,
+            } => {
+                let percent = if total == 0 {
+                    0.0
+                } else {
+                    written as f64 * 100.0 / total as f64
+                };
+                eprintln!("\r{state}: {written}/{total} ({percent:.1}%)");
+            }
+            DownloadEvent::Finished(result) => println!(
+                "\n下载完成：{}（{} 个分片）",
+                result.output.display(),
+                result.segments
+            ),
+        }
+    }
+    task.await??;
+    Ok(())
+}
+
+fn parse_cookie_path(arguments: &[String]) -> Result<Option<PathBuf>> {
+    let mut iter = arguments.iter();
+    while let Some(value) = iter.next() {
+        if value == "--cookie-file" {
+            let path = iter
+                .next()
+                .ok_or_else(|| anyhow!("--cookie-file 缺少路径"))?;
+            return Ok(Some(PathBuf::from(path)));
+        }
+        if let Some(path) = value.strip_prefix("--cookie-file=") {
+            return Ok(Some(PathBuf::from(path)));
+        }
+    }
+    Ok(None)
+}
+
+fn print_usage() {
+    println!("飞舞 Rust 下载器\n\n用法：");
+    println!("  feiwu                  打开图形界面");
+    println!("  feiwu <直链> <输出> [线程数] 直接下载");
+    println!("  feiwu login [--cookie-file PATH] 终端二维码扫码登录");
+    println!("  feiwu download <直链> <输出> [线程数] [--cookie-file PATH]");
+    println!("\n环境变量：FEIWU_COOKIE_FILE 可设置默认 Cookie 文件路径");
 }

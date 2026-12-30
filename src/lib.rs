@@ -4,6 +4,7 @@ pub mod downloader;
 pub mod planner;
 pub mod probe;
 pub mod qmeta;
+pub mod qrlogin;
 
 pub use downloader::{DownloadConfig, DownloadEvent, DownloadResult, Downloader};
 pub use planner::{Segment, split};
