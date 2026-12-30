@@ -3,6 +3,7 @@
 pub mod batch;
 pub mod cloud;
 pub mod downloader;
+pub mod file_order;
 pub mod planner;
 pub mod probe;
 pub mod qmeta;

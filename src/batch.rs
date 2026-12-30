@@ -1,6 +1,6 @@
 //! 列表选择与批量下载规划。选择按显示顺序保存，文件夹展开后再逐个获取下载地址。
 
-use crate::cloud::File;
+use crate::{cloud::File, file_order::NameOrder};
 use anyhow::Result;
 use std::{
     collections::{BTreeSet, HashSet},
@@ -57,6 +57,27 @@ impl Selection {
 
     pub fn selected<'a>(&'a self, items: &'a [File]) -> impl Iterator<Item = &'a File> {
         self.rows.iter().filter_map(|&index| items.get(index))
+    }
+
+    /// 新页并入列表或切换顺序时，选择和 Shift 起点都跟着原文件移动。
+    pub fn sort_by_name(&mut self, files: &mut Vec<File>, order: NameOrder) {
+        if self.is_empty() {
+            order.sort(files);
+            return;
+        }
+        let old = std::mem::take(self);
+        let mut indexed: Vec<_> = files.drain(..).enumerate().collect();
+        indexed.sort_by(|(_, a), (_, b)| order.compare(a, b));
+        for (old_index, file) in indexed {
+            let row = files.len();
+            if old.contains(old_index) {
+                self.rows.insert(row);
+            }
+            if old.anchor == Some(old_index) {
+                self.anchor = Some(row);
+            }
+            files.push(file);
+        }
     }
 }
 
@@ -251,6 +272,38 @@ mod tests {
         assert_eq!(s.selected(&files).count(), 120);
         s.clear();
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn sorting_the_whole_directory_keeps_selection_and_shift_anchor() {
+        // 模拟分四页到达的 195 项，后续页的文件穿插在第一页中。
+        let mut files = Vec::new();
+        let mut s = Selection::default();
+        for page in 0..4 {
+            files.extend(
+                (page..195)
+                    .step_by(4)
+                    .map(|n| File::direct(format!("{n}.mp4"))),
+            );
+            s.sort_by_name(&mut files, NameOrder::Ascending);
+            if page == 0 {
+                s.click(1, false, false);
+                s.click(3, true, false);
+            }
+        }
+        assert_eq!(rows(&s), [4, 12]);
+        assert!(
+            files
+                .iter()
+                .enumerate()
+                .all(|(n, f)| f.name == format!("{n}.mp4"))
+        );
+        s.sort_by_name(&mut files, NameOrder::Descending);
+        let picked: Vec<_> = s.selected(&files).map(|f| f.name.as_str()).collect();
+        assert_eq!(picked, ["12.mp4", "4.mp4"]);
+        s.click(180, false, true);
+        let picked: Vec<_> = s.selected(&files).map(|f| f.name.as_str()).collect();
+        assert_eq!(picked, ["14.mp4", "13.mp4", "12.mp4"]);
     }
 
     fn folder(id: &str) -> File {

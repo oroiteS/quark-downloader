@@ -109,7 +109,7 @@ pub struct Cloud<'a> {
     cookie: Option<&'a str>,
 }
 
-// 列表和批量下载共用分页逻辑。只追加新条目，已经显示的行号和选择不会移动。
+// 列表和批量下载共用分页逻辑。按文件 ID 跨页去重，显示顺序由客户端决定。
 async fn read_pages(
     mut fetch: impl AsyncFnMut(usize) -> Result<Vec<File>>,
     mut append: impl FnMut(Vec<File>) -> Result<()>,

@@ -129,6 +129,8 @@ pub(super) fn icon_asset(name: &str) -> Option<Vec<u8>> {
         "user" => "M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0M4 21v-1a8 6 0 0 1 16 0v1",
         "folder" => "M3 19V5h7l2 2h9v12z",
         "file" => "M6 3h8l5 5v13H6zM14 3v6h5M9 13h7m-7 4h5",
+        "sort-up" => "M12 20V4m-6 6 6-6 6 6",
+        "sort-down" => "M12 4v16m-6-6 6 6 6-6",
         "link" => "M10 14l4-4m-6 1-3 3a4 4 0 0 0 5 6l4-4m2-3 3-3a4 4 0 0 0-5-6l-4 4",
         "drive" => "M6 18a4 4 0 0 1 0-8 6 6 0 0 1 12-1 4.5 4.5 0 0 1 0 9z",
         "qr" => "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h4m-7 4h3m4 0v-1",

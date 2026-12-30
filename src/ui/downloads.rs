@@ -9,6 +9,7 @@ use feiwu::{
 pub(super) struct DownloadBatch {
     pub source: Source,
     pub entries: Vec<File>,
+    pub name_order: NameOrder,
     pub output_dir: PathBuf,
     pub threads: usize,
     pub cookie: Option<Arc<str>>,
@@ -50,7 +51,9 @@ impl DownloadBatch {
         let downloader = Downloader::new()?;
         let entries = std::mem::take(&mut self.entries);
         let plan = batch::plan(&self.output_dir, entries, async |id: String| {
-            cloud.list_all(&self.source, &id).await
+            let mut children = cloud.list_all(&self.source, &id).await?;
+            self.name_order.sort(&mut children);
+            Ok(children)
         })
         .await;
         {

@@ -7,12 +7,24 @@ pub(super) struct Browser {
     input: Option<(String, String)>,
     path: Vec<(String, String)>,
     items: Vec<File>,
+    pending: Vec<File>,
+    name_order: NameOrder,
     selection: Selection,
     busy: bool,
     error: String,
 }
 
 impl Browser {
+    // 只在绘制新一帧前合并分页，避免后台加载在鼠标按下时改变可见行的含义。
+    fn prepare_rows(&mut self, order: NameOrder) {
+        if self.pending.is_empty() && self.name_order == order {
+            return;
+        }
+        self.items.append(&mut self.pending);
+        self.selection.sort_by_name(&mut self.items, order);
+        self.name_order = order;
+    }
+
     fn matches_inputs(&self, view: &DownloaderView, cx: &App) -> bool {
         self.input.as_ref().is_none_or(|(text, code)| {
             text.as_str() == view.url_input.read(cx).content.as_str()
@@ -55,7 +67,7 @@ impl Browser {
                             .context("已离开目录")?
                             .lock()
                             .unwrap()
-                            .items
+                            .pending
                             .extend(items);
                         Ok(())
                     })
@@ -131,6 +143,12 @@ impl DownloaderView {
 
     fn open_link(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.parse_share(window, cx);
+    }
+
+    fn toggle_name_order(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.settings.name_order = self.settings.name_order.reversed();
+        self.settings.save();
+        cx.notify();
     }
 
     pub(super) fn parse_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -237,7 +255,8 @@ impl DownloaderView {
             return;
         }
         let browser = self.browser().lock().unwrap();
-        if !browser.matches_inputs(self, cx) || (all && (browser.busy || !browser.error.is_empty()))
+        if !browser.matches_inputs(self, cx)
+            || (all && (browser.busy || !browser.pending.is_empty() || !browser.error.is_empty()))
         {
             return;
         }
@@ -262,6 +281,7 @@ impl DownloaderView {
         let batch = DownloadBatch {
             source,
             entries,
+            name_order: browser.name_order,
             output_dir: self.settings.output_dir.clone(),
             threads: self.settings.threads,
             cookie: login.cookie.clone(),
@@ -286,7 +306,8 @@ impl DownloaderView {
     ) -> gpui::Div {
         let share = self.home_tab == HomeTab::Share;
         let list = self.browser();
-        let current = list.lock().unwrap();
+        let mut current = list.lock().unwrap();
+        current.prepare_rows(self.settings.name_order);
         // 编辑链接或提取码后，旧列表不能再作为当前输入的下载结果。
         let blank = Browser::default();
         let browser = if current.matches_inputs(self, cx) {
@@ -416,6 +437,18 @@ impl DownloaderView {
                     })
                     .child(status),
             );
+            if count > 1 {
+                let (label, glyph) = match browser.name_order {
+                    NameOrder::Ascending => ("名称升序", "sort-up"),
+                    NameOrder::Descending => ("名称降序", "sort-down"),
+                };
+                toolbar = toolbar.child(
+                    button("name-order", label, p)
+                        .gap_1()
+                        .child(icon(glyph, p.accent, 16.))
+                        .on_click(cx.listener(Self::toggle_name_order)),
+                );
+            }
         }
         if browser.source.is_some() && !signed_out {
             if !browser.path.is_empty() {
@@ -457,7 +490,11 @@ impl DownloaderView {
         } else if !browser.items.is_empty() {
             let palette = *p;
             let list = Arc::clone(list);
-            let id = ("file-list", Arc::as_ptr(&list) as usize);
+            let list_id = match browser.name_order {
+                NameOrder::Ascending => "file-list-asc",
+                NameOrder::Descending => "file-list-desc",
+            };
+            let id = (list_id, Arc::as_ptr(&list) as usize);
             div()
                 .size_full()
                 .on_key_down(cx.listener(Self::list_key))
@@ -601,7 +638,7 @@ fn file_row(
         file.size.map(format_bytes).unwrap_or_default()
     };
     div()
-        .id(("file-row", index))
+        .id(SharedString::from(format!("file-row-{}", file.id)))
         .tab_index(0)
         .h(px(48.))
         .w_full()

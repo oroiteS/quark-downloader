@@ -14,6 +14,7 @@ use downloads::DownloadBatch;
 use feiwu::cloud::{self, Cloud, File, Source};
 use feiwu::{
     DownloadConfig, DownloadEvent, Downloader,
+    file_order::NameOrder,
     qrlogin::{
         AccountInfo, QrLogin, QrState, default_cookie_path, fetch_account_info, fetch_capacity,
         load_cookie, save_cookie,
@@ -134,6 +135,7 @@ struct SettingsState {
     theme: ThemeChoice,
     threads: usize,
     output_dir: PathBuf,
+    name_order: NameOrder,
 }
 
 impl SettingsState {
@@ -142,6 +144,7 @@ impl SettingsState {
             theme: ThemeChoice::System,
             threads: normalize_threads(default_threads),
             output_dir: default_dir,
+            name_order: NameOrder::default(),
         };
         if let Ok(contents) = fs::read_to_string(settings_path()) {
             for line in contents.lines() {
@@ -156,6 +159,7 @@ impl SettingsState {
                         }
                     }
                     "output_dir" if !value.is_empty() => settings.output_dir = value.into(),
+                    "name_order" if value == "desc" => settings.name_order = NameOrder::Descending,
                     _ => {}
                 }
             }
@@ -169,10 +173,14 @@ impl SettingsState {
             let _ = fs::create_dir_all(parent);
         }
         let contents = format!(
-            "theme={}\nthreads={}\noutput_dir={}\n",
+            "theme={}\nthreads={}\noutput_dir={}\nname_order={}\n",
             self.theme.as_str(),
             self.threads,
-            self.output_dir.display()
+            self.output_dir.display(),
+            match self.name_order {
+                NameOrder::Ascending => "asc",
+                NameOrder::Descending => "desc",
+            }
         );
         let _ = fs::write(path, contents);
     }
@@ -1886,6 +1894,7 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
         DownloadBatch {
             source: Source::Direct(initial_url.clone()),
             entries: vec![File::direct(filename_from_url(&initial_url))],
+            name_order: settings.name_order,
             output_dir: settings.output_dir.clone(),
             threads: settings.threads,
             cookie: login_shared.lock().unwrap().cookie.clone(),
