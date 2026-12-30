@@ -7,8 +7,8 @@ use anyhow::{Context as AnyhowContext, Result as AnyResult};
 use feiwu::{
     DownloadConfig, DownloadEvent, Downloader,
     qrlogin::{
-        AccountInfo, QrLogin, QrState, default_cookie_path, fetch_capacity, load_cookie,
-        save_cookie,
+        AccountInfo, QrLogin, QrState, default_cookie_path, fetch_account_info, fetch_capacity,
+        load_cookie, save_cookie,
     },
 };
 use gpui::{
@@ -987,6 +987,7 @@ impl DownloaderView {
 
     fn logout(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         let _ = fs::remove_file(default_cookie_path());
+        let _ = fs::remove_file(account_profile_path());
         self.snapshot.lock().unwrap().logged_in = false;
         let mut login = self.login.lock().unwrap();
         login.success = false;
@@ -2482,6 +2483,8 @@ fn normalize_avatar_url(value: &str) -> Option<String> {
         None
     } else if value.starts_with("//") {
         Some(format!("https:{value}"))
+    } else if let Some(value) = value.strip_prefix("http://") {
+        Some(format!("https://{value}"))
     } else {
         Some(value.to_owned())
     }
@@ -2689,6 +2692,7 @@ fn spawn_qr_login(state: Arc<Mutex<LoginSnapshot>>, drive: Arc<Mutex<DriveSnapsh
                                 let capacity = fetch_capacity(&cookie).await.ok();
                                 let mut state = state.lock().unwrap();
                                 apply_account(&mut state, account, capacity);
+                                save_account_profile(&state);
                                 state.busy = false;
                                 state.success = true;
                                 state.state = "登录成功".into();
@@ -2749,12 +2753,17 @@ fn spawn_capacity_refresh(state: Arc<Mutex<LoginSnapshot>>) {
             let Some(cookie) = cookie else {
                 return;
             };
-            if let Ok((total, used)) = fetch_capacity(&cookie).await {
-                let mut state = state.lock().unwrap();
-                state.success = true;
+            let account = fetch_account_info(&cookie).await.ok();
+            let capacity = fetch_capacity(&cookie).await.ok();
+            let mut state = state.lock().unwrap();
+            if let Some(account) = account {
+                apply_account(&mut state, account, capacity);
+                save_account_profile(&state);
+            } else if let Some((total, used)) = capacity {
                 state.total_capacity = Some(total);
                 state.used = Some(used);
             }
+            state.success = true;
         });
     });
 }
@@ -2846,6 +2855,41 @@ fn apply_account(state: &mut LoginSnapshot, account: AccountInfo, capacity: Opti
         state.total_capacity = Some(total);
         state.used = Some(used);
     }
+}
+
+fn account_profile_path() -> PathBuf {
+    config_dir().join("account.json")
+}
+
+fn save_account_profile(state: &LoginSnapshot) {
+    let path = account_profile_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let value = serde_json::json!({
+        "nickname": state.account_name,
+        "avatar_url": state.avatar_url,
+    });
+    if let Ok(contents) = serde_json::to_vec(&value) {
+        let _ = fs::write(path, contents);
+    }
+}
+
+fn load_account_profile() -> Option<AccountInfo> {
+    let contents = fs::read(account_profile_path()).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&contents).ok()?;
+    Some(AccountInfo {
+        nickname: value
+            .get("nickname")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        avatar_url: value
+            .get("avatar_url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    })
 }
 
 fn load_history() -> Vec<HistoryItem> {
@@ -3003,6 +3047,12 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
     let shared = Arc::new(Mutex::new(initial.clone()));
     let login_shared = Arc::new(Mutex::new(LoginSnapshot::default()));
     if logged_in {
+        if let Some(account) = load_account_profile() {
+            let mut login = login_shared.lock().unwrap();
+            login.account_name = account.nickname;
+            login.avatar_url = account.avatar_url;
+            login.success = true;
+        }
         spawn_capacity_refresh(Arc::clone(&login_shared));
     }
     let history = Arc::new(Mutex::new(load_history()));

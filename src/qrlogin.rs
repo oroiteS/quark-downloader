@@ -320,6 +320,40 @@ pub async fn fetch_capacity(cookie: &str) -> Result<(u64, u64)> {
     Ok((total, used))
 }
 
+/// 使用现有 Cookie 读取当前账号的昵称和头像。
+pub async fn fetch_account_info(cookie: &str) -> Result<AccountInfo> {
+    let client = Client::builder()
+        .user_agent(USER_AGENT)
+        .build()
+        .context("创建账号信息 HTTP 客户端失败")?;
+    let response = client
+        .get("https://pan.quark.cn/account/info")
+        .header(header::COOKIE, cookie)
+        .header(header::REFERER, "https://pan.quark.cn/")
+        .send()
+        .await
+        .context("查询账号信息失败")?;
+    if !response.status().is_success() {
+        return Err(anyhow!("查询账号信息返回 HTTP {}", response.status()));
+    }
+    let envelope: Value = response
+        .bytes()
+        .await
+        .context("读取账号信息响应失败")
+        .and_then(|body| serde_json::from_slice(&body).context("解析账号信息响应失败"))?;
+    if envelope.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err(anyhow!("账号信息响应未确认成功"));
+    }
+    Ok(AccountInfo {
+        nickname: value_string(&envelope, "nickname").unwrap_or_default(),
+        avatar_url: value_string(&envelope, "avatarUri")
+            .or_else(|| value_string(&envelope, "avatar_url"))
+            .or_else(|| value_string(&envelope, "avatarUrl"))
+            .or_else(|| value_string(&envelope, "avatar"))
+            .unwrap_or_default(),
+    })
+}
+
 /// 将 Cookie 写入指定文件，供 GUI 或下载命令复用。
 pub fn save_cookie(path: &Path, cookie: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
