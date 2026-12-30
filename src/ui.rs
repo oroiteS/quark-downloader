@@ -152,6 +152,7 @@ impl Render for DownloaderView {
             )
             .child(div().text_sm().child("直链"))
             .child(input_box(
+                "url-input",
                 &self.url,
                 "粘贴分享直链或文件直链",
                 url_focus,
@@ -159,6 +160,7 @@ impl Render for DownloaderView {
             ))
             .child(div().text_sm().child("输出路径"))
             .child(input_box(
+                "output-input",
                 &self.output,
                 "download.bin",
                 output_focus,
@@ -166,6 +168,7 @@ impl Render for DownloaderView {
             ))
             .child(div().text_sm().child("并发数"))
             .child(input_box(
+                "threads-input",
                 &self.threads,
                 "32",
                 threads_focus,
@@ -215,6 +218,7 @@ impl Render for DownloaderView {
 }
 
 fn input_box(
+    id: &'static str,
     value: &str,
     placeholder: &str,
     focus: FocusHandle,
@@ -231,7 +235,7 @@ fn input_box(
         rgb(0xf3f4f6)
     };
     div()
-        .id(format!("input-{placeholder}"))
+        .id(id)
         .track_focus(&focus)
         .w_full()
         .h(px(36.))
@@ -331,7 +335,7 @@ pub fn run(url: Option<String>, output: Option<PathBuf>, threads: usize) {
         },
         ..Snapshot::default()
     };
-    let shared = Arc::new(Mutex::new(initial));
+    let shared = Arc::new(Mutex::new(initial.clone()));
     if !initial_url.is_empty() {
         spawn_download(
             Arc::clone(&shared),
