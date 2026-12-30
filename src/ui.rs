@@ -86,7 +86,7 @@ pub fn run(url: Option<String>, output: Option<PathBuf>, threads: usize) {
                 }
             }).detach();
             view
-        }).detach_and_log_err(cx);
+        }).expect("打开飞舞窗口失败");
         cx.activate(true);
     });
 }
