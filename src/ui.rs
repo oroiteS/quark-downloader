@@ -315,11 +315,14 @@ impl Render for DownloaderView {
                                 .justify_center()
                                 .items_center()
                                 .h(px(250.))
+                                .overflow_hidden()
                                 .p(px(12.))
                                 .rounded_lg()
                                 .bg(rgb(0x0b1120))
                                 .text_color(rgb(0xf8fafc))
-                                .text_sm()
+                                .font_family("Menlo")
+                                .text_size(px(6.))
+                                .line_height(px(6.))
                                 .child(qr_content),
                         )
                         .child(div().text_sm().text_color(state_color).child(
