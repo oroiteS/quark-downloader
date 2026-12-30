@@ -863,7 +863,7 @@ pub fn run(url: Option<String>, output: Option<PathBuf>, threads: usize) {
             KeyBinding::new("cmd-v", Paste, Some("feiwu-input")),
             KeyBinding::new("ctrl-v", Paste, Some("feiwu-input")),
         ]);
-        let bounds = Bounds::centered(None, size(px(720.), px(520.)), cx);
+        let bounds = Bounds::centered(None, size(px(1040.), px(720.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
