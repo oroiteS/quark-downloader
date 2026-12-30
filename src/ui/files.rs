@@ -1,58 +1,72 @@
 use super::*;
-use feiwu::cloud::{Cloud, File, PAGE_SIZE, Source};
+use feiwu::batch::Selection;
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub(super) struct Browser {
     source: Option<Source>,
     input: Option<(String, String)>,
     path: Vec<(String, String)>,
-    page: usize,
     items: Vec<File>,
+    selection: Selection,
     busy: bool,
     error: String,
 }
 
 impl Browser {
-    fn load(
-        mut self,
-        cookie: Option<Arc<str>>,
-        link: Option<(String, String)>,
-    ) -> Arc<Mutex<Self>> {
-        if link.is_some() {
-            self.input = link.clone();
-        }
+    fn matches_inputs(&self, view: &DownloaderView, cx: &App) -> bool {
+        self.input.as_ref().is_none_or(|(text, code)| {
+            text.as_str() == view.url_input.read(cx).content.as_str()
+                && code.as_str() == view.code_input.read(cx).content.as_str()
+        })
+    }
+
+    fn load(mut self, cookie: Option<Arc<str>>) -> Arc<Mutex<Self>> {
         self.busy = true;
-        self.error.clear();
-        self.items.clear();
-        self.page = self.page.max(1);
-        let page = self.page;
         let directory = self
             .path
             .last()
             .map(|(id, _)| id.clone())
             .unwrap_or_else(|| "0".into());
         let source = self.source.clone();
-        // 每次打开目录都换一份结果，较早的请求返回时不会覆盖当前列表。
+        let input = self.input.clone();
+        // 目录切换会丢弃旧结果。后台只持有弱引用，用户离开目录后无需继续翻页。
         let shared = Arc::new(Mutex::new(self));
-        let result = shared.clone();
+        let result = Arc::downgrade(&shared);
         thread::spawn(move || {
             let response = tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let cloud = Cloud::new(cookie.as_deref())?;
-                let source = match link {
-                    Some((text, code)) => cloud.open(&text, &code).await?,
-                    None => source.context("请重新打开链接。")?,
+                let source = match source {
+                    Some(source) => source,
+                    None => {
+                        let (text, code) = input.context("请重新打开链接。")?;
+                        cloud.open(&text, &code).await?
+                    }
                 };
-                let items = cloud.list(&source, &directory, page).await?;
-                Ok::<_, anyhow::Error>((source, items))
+                result
+                    .upgrade()
+                    .context("已离开目录")?
+                    .lock()
+                    .unwrap()
+                    .source = Some(source.clone());
+                cloud
+                    .read_directory(&source, &directory, |items| {
+                        result
+                            .upgrade()
+                            .context("已离开目录")?
+                            .lock()
+                            .unwrap()
+                            .items
+                            .extend(items);
+                        Ok(())
+                    })
+                    .await
             });
-            let mut state = result.lock().unwrap();
-            state.busy = false;
-            match response {
-                Ok((source, items)) => {
-                    state.source = Some(source);
-                    state.items = items;
+            if let Some(result) = result.upgrade() {
+                let mut state = result.lock().unwrap();
+                state.busy = false;
+                if let Err(error) = response {
+                    state.error = error.to_string();
                 }
-                Err(error) => state.error = error.to_string(),
             }
         });
         shared
@@ -60,10 +74,10 @@ impl Browser {
 }
 
 impl DownloaderView {
-    fn browser(&mut self) -> &mut Arc<Mutex<Browser>> {
+    fn browser(&self) -> &Arc<Mutex<Browser>> {
         match self.home_tab {
-            HomeTab::Share => &mut self.share,
-            HomeTab::Drive => &mut self.drive,
+            HomeTab::Share => &self.share,
+            HomeTab::Drive => &self.drive,
         }
     }
 
@@ -87,18 +101,31 @@ impl DownloaderView {
                 source: Some(Source::Drive),
                 ..Default::default()
             }
-            .load(cookie, None);
+            .load(cookie);
         }
     }
 
-    fn navigate(&mut self, change: impl FnOnce(&mut Browser), cx: &mut Context<Self>) {
+    fn navigate(
+        &mut self,
+        change: impl FnOnce(&mut Vec<(String, String)>),
+        cx: &mut Context<Self>,
+    ) {
         let cookie = self.login.lock().unwrap().cookie.clone();
-        let mut browser = self.browser().lock().unwrap().clone();
-        if browser.busy {
-            return;
+        let mut next = {
+            let current = self.browser().lock().unwrap();
+            Browser {
+                source: current.source.clone(),
+                input: current.input.clone(),
+                path: current.path.clone(),
+                ..Default::default()
+            }
+        };
+        change(&mut next.path);
+        let next = next.load(cookie);
+        match self.home_tab {
+            HomeTab::Share => self.share = next,
+            HomeTab::Drive => self.drive = next,
         }
-        change(&mut browser);
-        *self.browser() = browser.load(cookie, None);
         cx.notify();
     }
 
@@ -128,7 +155,11 @@ impl DownloaderView {
             }));
         } else {
             let cookie = self.login.lock().unwrap().cookie.clone();
-            self.share = Browser::default().load(cookie, Some((text, code)));
+            self.share = Browser {
+                input: Some((text, code)),
+                ..Default::default()
+            }
+            .load(cookie);
         }
         cx.notify();
     }
@@ -157,59 +188,91 @@ impl DownloaderView {
         }
     }
 
-    fn choose_file(&mut self, index: usize, cx: &mut Context<Self>) {
-        let browser = self.browser().lock().unwrap().clone();
-        let (Some(source), Some(file)) = (browser.source, browser.items.get(index)) else {
+    fn select_row(&mut self, index: usize, event: &ClickEvent, cx: &mut Context<Self>) {
+        let (toggle, range, open) = match event {
+            ClickEvent::Mouse(click) if click.down.button == MouseButton::Left => {
+                // GPUI 按平台映射系统多选键，macOS 用 Command，Windows 和 Linux 用 Ctrl。
+                let modifiers = click.down.modifiers;
+                (
+                    modifiers.secondary(),
+                    modifiers.shift,
+                    event.click_count() == 2,
+                )
+            }
+            ClickEvent::Mouse(_) => return,
+            ClickEvent::Keyboard(key) => match key.button {
+                gpui::KeyboardButton::Enter => (false, false, true),
+                gpui::KeyboardButton::Space => (true, false, false),
+            },
+        };
+        let mut browser = self.browser().lock().unwrap();
+        let Some(file) = browser.items.get(index) else {
             return;
         };
-        if file.dir {
-            self.navigate(
-                |b| {
-                    b.page = 1;
-                    b.path.push((file.id.clone(), file.name.clone()));
-                },
-                cx,
-            );
-            return;
-        }
-        if self.snapshot.lock().unwrap().active() {
-            self.page = Page::Tasks;
-            cx.notify();
-            return;
-        }
-        let name = match &source {
-            Source::Direct(url) => filename_from_url(url),
-            _ => file
-                .name
-                .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_"),
-        };
-        let name = name.trim_end_matches([' ', '.']);
-        let name = if name.is_empty() {
-            "夸克下载文件"
+        if open && file.dir && !range && !toggle {
+            let folder = (file.id.clone(), file.name.clone());
+            drop(browser);
+            self.navigate(|path| path.push(folder), cx);
         } else {
-            name
+            browser.selection.click(index, toggle, range);
+            cx.notify();
+        }
+    }
+
+    fn list_key(&mut self, event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let mut browser = self.browser().lock().unwrap();
+        let count = browser.items.len();
+        match event.keystroke.key.as_str() {
+            "a" if event.keystroke.modifiers.secondary() => browser.selection.select_all(count),
+            "escape" => browser.selection.clear(),
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn download_files(&mut self, all: bool, cx: &mut Context<Self>) {
+        let login = self.login.lock().unwrap();
+        if login.revision != self.revision || self.snapshot.lock().unwrap().active() {
+            return;
+        }
+        let browser = self.browser().lock().unwrap();
+        if !browser.matches_inputs(self, cx) || (all && (browser.busy || !browser.error.is_empty()))
+        {
+            return;
+        }
+        let Some(source) = browser.source.clone() else {
+            return;
         };
-        let output = available_path(&self.settings.output_dir, name);
-        let mut snapshot = self.snapshot.lock().unwrap();
-        snapshot.output_dir = self.settings.output_dir.display().to_string();
-        snapshot.output_file = output.display().to_string();
-        snapshot.threads = self.settings.threads;
-        snapshot.written = 0;
-        snapshot.total = file.size.unwrap_or(0);
-        snapshot.state = "准备下载".into();
-        snapshot.logs.push(format!("准备下载：{name}"));
-        self.pause_flag.store(false, Ordering::Relaxed);
-        let cookie = self.login.lock().unwrap().cookie.clone();
-        spawn_download(
+        let mut entries = if all {
+            browser.items.clone()
+        } else {
+            browser
+                .selection
+                .selected(&browser.items)
+                .cloned()
+                .collect()
+        };
+        if entries.is_empty() {
+            return;
+        }
+        if let Source::Direct(url) = &source {
+            entries[0].name = filename_from_url(url);
+        }
+        let batch = DownloadBatch {
+            source,
+            entries,
+            output_dir: self.settings.output_dir.clone(),
+            threads: self.settings.threads,
+            cookie: login.cookie.clone(),
+        };
+        drop(browser);
+        drop(login);
+        batch.start(
             self.snapshot.clone(),
             self.history.clone(),
             self.pause_flag.clone(),
-            DownloadSource::Cloud(source, file.clone()),
-            output,
-            self.settings.threads,
-            cookie,
         );
-        drop(snapshot);
         self.page = Page::Tasks;
         cx.notify();
     }
@@ -222,17 +285,14 @@ impl DownloaderView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let share = self.home_tab == HomeTab::Share;
-        let list = if share { &self.share } else { &self.drive };
+        let list = self.browser();
         let current = list.lock().unwrap();
         // 编辑链接或提取码后，旧列表不能再作为当前输入的下载结果。
         let blank = Browser::default();
-        let browser = if current.input.as_ref().is_some_and(|(text, code)| {
-            text.as_str() != self.url_input.read(cx).content.as_str()
-                || code.as_str() != self.code_input.read(cx).content.as_str()
-        }) {
-            &blank
-        } else {
+        let browser = if current.matches_inputs(self, cx) {
             &*current
+        } else {
+            &blank
         };
         let tab = |id: &'static str, glyph: &'static str, label: &'static str, selected: bool| {
             let color = if selected { p.accent } else { p.muted };
@@ -296,7 +356,12 @@ impl DownloaderView {
                 .child(if browser.busy {
                     disabled("解析中…", p)
                 } else {
-                    primary("parse-share", "解析", p)
+                    let parse = if browser.items.is_empty() {
+                        primary("parse-share", "解析", p)
+                    } else {
+                        button("parse-share", "解析", p)
+                    };
+                    parse
                         .on_click(cx.listener(Self::open_link))
                         .into_any_element()
                 });
@@ -326,33 +391,46 @@ impl DownloaderView {
                     .text_sm()
                     .child(title.to_owned()),
             );
-        if !browser.busy && browser.source.is_some() && !signed_out {
+        if !signed_out && !browser.items.is_empty() {
+            let count = browser.items.len();
+            let selected = browser.selection.len();
+            let status = if !browser.error.is_empty() {
+                "列表未加载完，请刷新".to_owned()
+            } else if browser.busy {
+                format!("已加载 {count} 项…")
+            } else if selected == 0 {
+                format!("共 {count} 项")
+            } else {
+                format!("已选 {selected} 项，共 {count} 项")
+            };
+            toolbar = toolbar.child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(if !browser.error.is_empty() {
+                        p.danger
+                    } else if selected > 0 {
+                        p.accent
+                    } else {
+                        p.muted
+                    })
+                    .child(status),
+            );
+        }
+        if browser.source.is_some() && !signed_out {
             if !browser.path.is_empty() {
                 toolbar = toolbar.child(button("folder-up", "上一级", p).on_click(cx.listener(
                     |view, _, _, cx| {
                         view.navigate(
-                            |b| {
-                                b.path.pop();
-                                b.page = 1;
+                            |path| {
+                                path.pop();
                             },
                             cx,
                         )
                     },
                 )));
             }
-            if browser.page > 1 {
-                toolbar = toolbar
-                    .child(button("previous-page", "上一页", p).on_click(
-                        cx.listener(|view, _, _, cx| view.navigate(|b| b.page -= 1, cx)),
-                    ));
-            }
-            if browser.items.len() == PAGE_SIZE {
-                toolbar = toolbar
-                    .child(button("next-page", "下一页", p).on_click(
-                        cx.listener(|view, _, _, cx| view.navigate(|b| b.page += 1, cx)),
-                    ));
-            }
-            if !matches!(browser.source, Some(Source::Direct(_))) {
+            if !browser.busy && !matches!(browser.source, Some(Source::Direct(_))) {
                 toolbar = toolbar.child(
                     button("drive-refresh", "刷新", p)
                         .on_click(cx.listener(|view, _, _, cx| view.navigate(|_| {}, cx))),
@@ -375,6 +453,34 @@ impl DownloaderView {
                 .child("登录后即可查看网盘文件。")
                 .child(
                     primary("drive-login", "前往登录", p).on_click(cx.listener(Self::show_login)),
+                )
+        } else if !browser.items.is_empty() {
+            let palette = *p;
+            let list = Arc::clone(list);
+            let id = ("file-list", Arc::as_ptr(&list) as usize);
+            div()
+                .size_full()
+                .on_key_down(cx.listener(Self::list_key))
+                .child(
+                    gpui::uniform_list(
+                        id,
+                        browser.items.len(),
+                        cx.processor(move |_, range: Range<usize>, _, cx| {
+                            let browser = list.lock().unwrap();
+                            range
+                                .map(|index| {
+                                    file_row(
+                                        index,
+                                        &browser.items[index],
+                                        browser.selection.contains(index),
+                                        &palette,
+                                        cx,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .size_full(),
                 )
         } else if browser.busy {
             empty.child("正在读取文件…")
@@ -399,64 +505,69 @@ impl DownloaderView {
                 .child(
                     button("paste-share", "粘贴并解析", p).on_click(cx.listener(Self::paste_link)),
                 )
-        } else if browser.items.is_empty() {
-            empty.child(if browser.page > 1 {
-                "已经没有更多文件了"
-            } else {
-                "这个文件夹是空的"
-            })
         } else {
-            div()
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .children(browser.items.iter().enumerate().map(|(i, file)| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px(px(12.))
-                        .h(px(56.))
-                        .flex_shrink_0()
-                        .border_b_1()
-                        .border_color(p.border)
-                        .child(icon(if file.dir { "folder" } else { "file" }, p.muted, 20.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .child(file.name.clone()),
-                        )
-                        .child(div().text_sm().text_color(p.muted).child(if file.dir {
-                            "文件夹".into()
-                        } else {
-                            file.size.map(format_bytes).unwrap_or_default()
-                        }))
-                        .child(
-                            control(("file-action", i), p)
-                                .text_color(p.accent)
-                                .child(if file.dir {
-                                    "打开"
-                                } else if snapshot.active() {
-                                    "查看当前任务"
-                                } else {
-                                    "下载"
-                                })
-                                .on_click(
-                                    cx.listener(move |view, _, _, cx| view.choose_file(i, cx)),
-                                ),
-                        )
-                }))
+            empty.child("这个文件夹是空的")
         };
+        let ready = !signed_out && !browser.items.is_empty() && !snapshot.active();
+        let selected = ready && !browser.selection.is_empty();
+        let all = ready && !browser.busy && browser.error.is_empty();
+        let hint = if cfg!(target_os = "macos") {
+            "按住 ⌘ 多选，Shift 连选，双击打开文件夹"
+        } else {
+            "按住 Ctrl 多选，Shift 连选，双击打开文件夹"
+        };
+        let footer = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .child(download_button(
+                "download-selected",
+                "下载选中",
+                selected,
+                false,
+                p,
+                cx,
+            ))
+            .child(download_button(
+                "download-all",
+                "下载全部",
+                all,
+                true,
+                p,
+                cx,
+            ))
+            .child(
+                div()
+                    .ml_2()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .when(ready, |el| el.child(div().truncate().child(hint)))
+                    .when(snapshot.active(), |el| el.child("当前任务结束后可继续下载"))
+                    .child(
+                        div()
+                            .truncate()
+                            .child(format!("保存到  {}", self.output_dir)),
+                    ),
+            )
+            .when(snapshot.active(), |el| {
+                el.child(
+                    button("current-task", "查看任务", p).on_click(cx.listener(Self::show_tasks)),
+                )
+            });
+
         view.child(
             div()
                 .flex()
                 .flex_1()
                 .flex_col()
                 .gap_2()
-                .min_h(px(228.))
+                .min_h(px(212.))
                 .child(toolbar)
                 .child(
                     div()
@@ -464,8 +575,7 @@ impl DownloaderView {
                         .flex_col()
                         .flex_1()
                         .min_h(px(0.))
-                        .id(if share { "share-files" } else { "drive-files" })
-                        .overflow_y_scroll()
+                        .overflow_hidden()
                         .rounded_lg()
                         .bg(p.surface)
                         .border_1()
@@ -473,37 +583,100 @@ impl DownloaderView {
                         .child(body),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_sm()
-                .text_color(p.muted)
-                .child("保存到")
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .child(self.output_dir.clone()),
-                ),
-        )
+        .child(footer)
     }
 }
 
-fn available_path(dir: &Path, name: &str) -> PathBuf {
-    let original = dir.join(name);
-    let stem = original.file_stem().unwrap_or_default().to_string_lossy();
-    let suffix = original
-        .extension()
-        .map(|ext| format!(".{}", ext.to_string_lossy()))
-        .unwrap_or_default();
-    let mut candidate = original.clone();
-    let mut n = 1;
-    while candidate.exists() && !PathBuf::from(format!("{}.qmeta", candidate.display())).is_file() {
-        candidate = dir.join(format!("{stem} ({n}){suffix}"));
-        n += 1;
+fn file_row(
+    index: usize,
+    file: &File,
+    selected: bool,
+    p: &Palette,
+    cx: &mut Context<DownloaderView>,
+) -> gpui::Stateful<gpui::Div> {
+    let color = if selected { p.accent } else { p.muted };
+    let detail = if file.dir {
+        "文件夹".to_owned()
+    } else {
+        file.size.map(format_bytes).unwrap_or_default()
+    };
+    div()
+        .id(("file-row", index))
+        .tab_index(0)
+        .h(px(48.))
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_3()
+        .pr(px(16.))
+        .text_sm()
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus(|s| s.border_color(p.outline))
+        .when(selected, |el| el.bg(p.accent_soft))
+        .when(!selected, |el| el.hover(|s| s.bg(p.surface_alt)))
+        .child(
+            div()
+                .w(px(3.))
+                .h(px(30.))
+                .rounded_full()
+                .flex_shrink_0()
+                .when(selected, |el| el.bg(p.accent)),
+        )
+        .child(icon(if file.dir { "folder" } else { "file" }, color, 19.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .child(file.name.clone()),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(if selected { p.text } else { p.muted })
+                .child(detail),
+        )
+        .on_click(cx.listener(move |view, event, _, cx| view.select_row(index, event, cx)))
+}
+
+fn download_button(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    all: bool,
+    p: &Palette,
+    cx: &mut Context<DownloaderView>,
+) -> gpui::AnyElement {
+    if !enabled {
+        return div()
+            .flex()
+            .flex_shrink_0()
+            .gap_2()
+            .items_center()
+            .justify_center()
+            .h(px(40.))
+            .px(px(12.))
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface)
+            .text_sm()
+            .text_color(p.muted)
+            .opacity(0.6)
+            .cursor(CursorStyle::OperationNotAllowed)
+            .child(icon("download", p.muted, 17.))
+            .child(label)
+            .into_any_element();
     }
-    candidate
+    let (action, color) = if all {
+        (button(id, label, p), p.text)
+    } else {
+        (primary(id, label, p), p.accent_text)
+    };
+    action
+        .flex_row_reverse()
+        .child(icon("download", color, 17.))
+        .on_click(cx.listener(move |view, _, _, cx| view.download_files(all, cx)))
+        .into_any_element()
 }

@@ -4,7 +4,7 @@ use crate::qrlogin::USER_AGENT;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, RequestBuilder, header};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use url::Url;
 
 const API: &str = "https://drive-pc.quark.cn/1/clouddrive";
@@ -27,6 +27,16 @@ pub struct File {
 }
 
 impl File {
+    pub fn direct(name: String) -> Self {
+        Self {
+            name,
+            id: String::new(),
+            size: None,
+            dir: false,
+            token: String::new(),
+        }
+    }
+
     fn parse(value: &Value) -> Option<Self> {
         let name = value
             .get("file_name")
@@ -97,6 +107,30 @@ fn parse_link(text: &str, code: &str) -> Result<(Url, String)> {
 pub struct Cloud<'a> {
     client: Client,
     cookie: Option<&'a str>,
+}
+
+// 列表和批量下载共用分页逻辑。只追加新条目，已经显示的行号和选择不会移动。
+async fn read_pages(
+    mut fetch: impl AsyncFnMut(usize) -> Result<Vec<File>>,
+    mut append: impl FnMut(Vec<File>) -> Result<()>,
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    for page in 1.. {
+        let mut files = fetch(page).await?;
+        let last = files.len() < PAGE_SIZE;
+        files.retain(|file| seen.insert(file.id.clone()));
+        ensure!(
+            last || !files.is_empty(),
+            "文件列表未能完整加载，请刷新后重试。"
+        );
+        if !files.is_empty() {
+            append(files)?;
+        }
+        if last {
+            break;
+        }
+    }
+    Ok(())
 }
 
 impl<'a> Cloud<'a> {
@@ -181,6 +215,29 @@ impl<'a> Cloud<'a> {
         })
     }
 
+    pub async fn read_directory(
+        &self,
+        source: &Source,
+        directory: &str,
+        append: impl FnMut(Vec<File>) -> Result<()>,
+    ) -> Result<()> {
+        read_pages(
+            async |page| self.list(source, directory, page).await,
+            append,
+        )
+        .await
+    }
+
+    pub async fn list_all(&self, source: &Source, directory: &str) -> Result<Vec<File>> {
+        let mut entries = Vec::new();
+        self.read_directory(source, directory, |page| {
+            entries.extend(page);
+            Ok(())
+        })
+        .await?;
+        Ok(entries)
+    }
+
     pub async fn list(&self, source: &Source, directory: &str, page: usize) -> Result<Vec<File>> {
         let req = match source {
             Source::Direct(link) => {
@@ -190,13 +247,7 @@ impl<'a> Cloud<'a> {
                     .and_then(|mut s| s.next_back())
                     .filter(|s| !s.is_empty())
                     .unwrap_or("夸克下载文件");
-                return Ok(vec![File {
-                    name: name.into(),
-                    id: String::new(),
-                    size: None,
-                    dir: false,
-                    token: String::new(),
-                }]);
+                return Ok(vec![File::direct(name.into())]);
             }
             Source::Drive => {
                 ensure!(self.cookie.is_some(), "请先登录夸克网盘。");
@@ -263,6 +314,46 @@ impl<'a> Cloud<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn page_files(from: usize, count: usize) -> Vec<File> {
+        (from..from + count)
+            .map(|index| {
+                let mut entry = File::direct(index.to_string());
+                entry.id = index.to_string();
+                entry
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn directory_includes_later_pages_and_drops_overlaps() {
+        let mut ids = Vec::new();
+        read_pages(
+            async |page| match page {
+                1 => Ok(page_files(0, PAGE_SIZE)),
+                2 => Ok(page_files(PAGE_SIZE - 1, 3)),
+                _ => panic!("unexpected page"),
+            },
+            |items| {
+                ids.extend(items.into_iter().map(|file| file.id));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ids,
+            (0..PAGE_SIZE + 2)
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_full_page_is_not_a_complete_directory() {
+        let result = read_pages(async |_| Ok(page_files(0, PAGE_SIZE)), |_| Ok(())).await;
+        assert!(result.is_err());
+    }
 
     #[test]
     fn handles_copied_messages_and_duplicate_links() {

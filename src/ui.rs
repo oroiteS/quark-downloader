@@ -4,11 +4,13 @@
 //! 复用同一套 Rust 模块，桌面端不会另写一套下载逻辑。
 
 mod account;
+mod downloads;
 mod files;
 mod theme;
 
 use account::LoginSnapshot;
 use anyhow::{Context as AnyhowContext, Result as AnyResult};
+use downloads::DownloadBatch;
 use feiwu::cloud::{self, Cloud, File, Source};
 use feiwu::{
     DownloadConfig, DownloadEvent, Downloader,
@@ -178,7 +180,9 @@ impl SettingsState {
 
 #[derive(Debug, Clone, Default)]
 struct Snapshot {
-    url: String,
+    batch_size: usize,
+    completed: usize,
+    failed: usize,
     output_dir: String,
     output_file: String,
     threads: usize,
@@ -190,7 +194,7 @@ struct Snapshot {
 
 impl Snapshot {
     fn active(&self) -> bool {
-        matches!(self.state.as_str(), "准备下载" | "下载中" | "已暂停")
+        matches!(self.state.as_str(), "正在整理文件…" | "下载中" | "已暂停")
     }
 }
 
@@ -942,9 +946,9 @@ impl DownloaderView {
     }
 
     fn pause_download(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.snapshot.lock().unwrap().state == "下载中" {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        if snapshot.state == "下载中" {
             self.pause_flag.store(true, Ordering::Relaxed);
-            let mut snapshot = self.snapshot.lock().unwrap();
             snapshot.state = "已暂停".into();
             snapshot.logs.push("下载已暂停".into());
         }
@@ -952,9 +956,9 @@ impl DownloaderView {
     }
 
     fn resume_download(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.snapshot.lock().unwrap().state == "已暂停" {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        if snapshot.state == "已暂停" {
             self.pause_flag.store(false, Ordering::Relaxed);
-            let mut snapshot = self.snapshot.lock().unwrap();
             snapshot.state = "下载中".into();
             snapshot.logs.push("下载已继续".into());
         }
@@ -970,7 +974,9 @@ impl DownloaderView {
         let mut snapshot = self.snapshot.lock().unwrap();
         if snapshot.state == "已完成" {
             snapshot.output_file.clear();
-            snapshot.url.clear();
+            snapshot.batch_size = 0;
+            snapshot.completed = 0;
+            snapshot.failed = 0;
             snapshot.written = 0;
             snapshot.total = 0;
             snapshot.state.clear();
@@ -1191,7 +1197,7 @@ impl DownloaderView {
             p.danger
         } else if snapshot.state == "已完成" {
             p.success
-        } else if snapshot.state == "已暂停" {
+        } else if matches!(snapshot.state.as_str(), "已暂停" | "部分完成") {
             p.accent
         } else {
             p.text
@@ -1251,8 +1257,16 @@ impl DownloaderView {
                 .gap_3()
                 .h(px(260.))
                 .child(icon("download", p.muted, 42.))
-                .child("暂无下载任务")
-                .child(primary("task-home", "选择文件", p).on_click(cx.listener(Self::show_home)))
+                .child(div().text_color(color).child(if snapshot.state.is_empty() {
+                    "暂无下载任务".to_owned()
+                } else {
+                    snapshot.state.clone()
+                }))
+                .when(!snapshot.active(), |el| {
+                    el.child(
+                        primary("task-home", "选择文件", p).on_click(cx.listener(Self::show_home)),
+                    )
+                })
         } else {
             let path = Path::new(&snapshot.output_file);
             let filename = path
@@ -1353,6 +1367,26 @@ impl DownloaderView {
                         .child("清空后，已下载的文件仍会保留在电脑上。"),
                 )
             })
+            .when(snapshot.batch_size > 1, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .text_sm()
+                        .child(format!(
+                            "共 {} 项，已完成 {} 项",
+                            snapshot.batch_size, snapshot.completed
+                        ))
+                        .when(snapshot.failed > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_color(p.danger)
+                                    .child(format!("{} 项失败，请查看下方记录", snapshot.failed)),
+                            )
+                        }),
+                )
+            })
             .child(content)
             .when(!snapshot.logs.is_empty(), |el| {
                 el.child(
@@ -1391,6 +1425,7 @@ impl DownloaderView {
                                     snapshot
                                         .logs
                                         .iter()
+                                        .rev()
                                         .map(|line| div().py(px(2.)).child(line.clone())),
                                 ),
                         ),
@@ -1691,124 +1726,6 @@ fn app_icon() -> Arc<Image> {
     .clone()
 }
 
-enum DownloadSource {
-    Direct(String),
-    Cloud(Source, File),
-}
-
-impl DownloadSource {
-    async fn resolve(self, cookie: Option<&str>) -> AnyResult<String> {
-        match self {
-            Self::Direct(url) => Ok(url),
-            Self::Cloud(source, file) => Cloud::new(cookie)?.download_url(&source, &file).await,
-        }
-    }
-}
-
-fn spawn_download(
-    snapshot: Arc<Mutex<Snapshot>>,
-    history: Arc<Mutex<Vec<HistoryItem>>>,
-    pause_flag: Arc<AtomicBool>,
-    source: DownloadSource,
-    output: PathBuf,
-    threads: usize,
-    cookie: Option<Arc<str>>,
-) {
-    thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().expect("创建 Tokio runtime 失败");
-        runtime.block_on(async move {
-            let downloader = match Downloader::new() {
-                Ok(value) => value,
-                Err(error) => {
-                    let mut snapshot = snapshot.lock().unwrap();
-                    snapshot.state = format!("错误：{error}");
-                    snapshot.logs.push(format!("下载失败：{error}"));
-                    return;
-                }
-            };
-            let url = match source.resolve(cookie.as_deref()).await {
-                Ok(url) => url,
-                Err(error) => {
-                    let mut snapshot = snapshot.lock().unwrap();
-                    snapshot.state = format!("错误：{error}");
-                    snapshot.logs.push(format!("下载失败：{error}"));
-                    return;
-                }
-            };
-            let cookie = cookie
-                .filter(|_| url::Url::parse(&url).is_ok_and(|url| cloud::is_quark(&url)))
-                .map(|s| s.to_string());
-            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let state_for_events = Arc::clone(&snapshot);
-            let history_for_events = Arc::clone(&history);
-            let task = tokio::spawn(async move {
-                while let Some(event) = receiver.recv().await {
-                    let mut snapshot = state_for_events.lock().unwrap();
-                    match event {
-                        DownloadEvent::Progress {
-                            written,
-                            total,
-                            state,
-                        } => {
-                            snapshot.written = written;
-                            snapshot.total = total;
-                            snapshot.state = if state == "running" {
-                                "下载中".into()
-                            } else if state == "paused" {
-                                "已暂停".into()
-                            } else {
-                                state
-                            };
-                            let state_label = snapshot.state.clone();
-                            if snapshot.logs.last().map(String::as_str)
-                                != Some(state_label.as_str())
-                            {
-                                snapshot.logs.push(state_label);
-                            }
-                        }
-                        DownloadEvent::Finished(result) => {
-                            snapshot.output_file = result.output.display().to_string();
-                            snapshot.total = result.total;
-                            snapshot.written = result.total;
-                            snapshot.state = "已完成".into();
-                            snapshot
-                                .logs
-                                .push(format!("下载完成：{}", result.output.display()));
-                            let mut history = history_for_events.lock().unwrap();
-                            history.insert(
-                                0,
-                                HistoryItem {
-                                    path: result.output.display().to_string(),
-                                    status: "已完成".into(),
-                                },
-                            );
-                            save_history(&history);
-                        }
-                    }
-                }
-            });
-            let result = downloader
-                .run(
-                    DownloadConfig {
-                        url,
-                        output,
-                        threads,
-                        cookie,
-                        pause: Some(pause_flag),
-                    },
-                    sender,
-                )
-                .await;
-            task.await.ok();
-            if let Err(error) = result {
-                let mut snapshot = snapshot.lock().unwrap();
-                snapshot.state = format!("错误：{error}");
-                snapshot.logs.push(format!("下载失败：{error}"));
-            }
-        });
-    });
-}
-
 fn open_path(path: &Path) {
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(path).spawn();
@@ -1961,40 +1878,22 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
     let is_share = url::Url::parse(&initial_url)
         .is_ok_and(|url| url.host_str() == Some("pan.quark.cn") && url.path().starts_with("/s/"));
     let auto_download = !initial_url.is_empty() && !is_share;
-    let initial_output_file = if !auto_download {
-        String::new()
-    } else {
-        settings
-            .output_dir
-            .join(filename_from_url(&initial_url))
-            .display()
-            .to_string()
-    };
-    let initial = Snapshot {
-        url: initial_url.clone(),
-        output_dir: settings.output_dir.display().to_string(),
-        output_file: initial_output_file,
-        threads: settings.threads,
-        state: if !auto_download {
-            String::new()
-        } else {
-            "准备下载".into()
-        },
-        ..Snapshot::default()
-    };
-    let shared = Arc::new(Mutex::new(initial.clone()));
+    let shared = Arc::new(Mutex::new(Snapshot::default()));
     let login_shared = LoginSnapshot::restore();
     let history = Arc::new(Mutex::new(load_history()));
     let pause_flag = Arc::new(AtomicBool::new(false));
     if auto_download {
-        spawn_download(
+        DownloadBatch {
+            source: Source::Direct(initial_url.clone()),
+            entries: vec![File::direct(filename_from_url(&initial_url))],
+            output_dir: settings.output_dir.clone(),
+            threads: settings.threads,
+            cookie: login_shared.lock().unwrap().cookie.clone(),
+        }
+        .start(
             Arc::clone(&shared),
             Arc::clone(&history),
             Arc::clone(&pause_flag),
-            DownloadSource::Direct(initial_url),
-            settings.output_dir.join(filename_from_url(&initial.url)),
-            settings.threads,
-            login_shared.lock().unwrap().cookie.clone(),
         );
     }
 
@@ -2030,7 +1929,7 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
                 move |window, cx| {
                     let url_input = cx.new(|cx| {
                         TextInput::new(
-                            initial.url.clone(),
+                            initial_url.clone(),
                             "粘贴夸克分享链接或文件直链",
                             cx.focus_handle().tab_stop(true),
                         )
