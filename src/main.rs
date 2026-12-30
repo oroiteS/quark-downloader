@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
-    let command_mode = arguments.get(1).is_some_and(|value| {
+    let _command_mode = arguments.get(1).is_some_and(|value| {
         matches!(
             value.as_str(),
             "login" | "download" | "--help" | "-h" | "--version" | "-V"
@@ -24,7 +24,7 @@ fn main() {
     });
 
     #[cfg(feature = "gui")]
-    if !command_mode {
+    if !_command_mode {
         let url = arguments.get(1).cloned();
         let output = arguments.get(2).map(PathBuf::from);
         let threads = arguments
@@ -129,15 +129,19 @@ async fn run_download(
     };
     let downloader = Downloader::new()?;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let task = tokio::spawn(downloader.run(
-        DownloadConfig {
-            url,
-            output,
-            threads,
-            cookie,
-        },
-        sender,
-    ));
+    let task = tokio::spawn(async move {
+        downloader
+            .run(
+                DownloadConfig {
+                    url,
+                    output,
+                    threads,
+                    cookie,
+                },
+                sender,
+            )
+            .await
+    });
     while let Some(event) = receiver.recv().await {
         match event {
             DownloadEvent::Progress {
