@@ -1,10 +1,10 @@
 //! GPUI 桌面入口。
 //!
 //! 窗口默认提供直链、输出路径和并发数输入框。命令行参数仍然有效，适合
-//! 脚本和拖拽启动。扫码登录协议在 `feiwu login` 命令中提供终端二维码。
+//! 脚本和拖拽启动。桌面端和命令行共用同一套扫码登录协议。
 
 use feiwu::{
-    qrlogin::{default_cookie_path, load_cookie},
+    qrlogin::{default_cookie_path, load_cookie, save_cookie, QrLogin, QrState},
     DownloadConfig, DownloadEvent, Downloader,
 };
 use gpui::{
@@ -12,7 +12,7 @@ use gpui::{
     FocusHandle, KeyBinding, KeyDownEvent, MouseButton, Window, WindowBounds, WindowOptions,
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -31,8 +31,19 @@ struct Snapshot {
     logged_in: bool,
 }
 
+#[derive(Debug, Default, Clone)]
+struct LoginSnapshot {
+    qr: String,
+    scan_url: String,
+    state: String,
+    visible: bool,
+    busy: bool,
+    success: bool,
+}
+
 struct DownloaderView {
     snapshot: Arc<Mutex<Snapshot>>,
+    login: Arc<Mutex<LoginSnapshot>>,
     url: String,
     output: String,
     threads: String,
@@ -45,6 +56,7 @@ struct DownloaderView {
 impl DownloaderView {
     fn new(
         snapshot: Arc<Mutex<Snapshot>>,
+        login: Arc<Mutex<LoginSnapshot>>,
         url: String,
         output: String,
         threads: usize,
@@ -52,6 +64,7 @@ impl DownloaderView {
     ) -> Self {
         Self {
             snapshot,
+            login,
             url,
             output,
             threads: threads.to_string(),
@@ -110,14 +123,49 @@ impl DownloaderView {
         }
     }
 
-    fn show_login_hint(
-        &mut self,
-        _event: &ClickEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.snapshot.lock().unwrap().state = "请在终端运行 feiwu login 完成扫码登录".into();
+    fn start_login(&mut self, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let mut login = self.login.lock().unwrap();
+        if login.busy {
+            return;
+        }
+        login.visible = true;
+        login.busy = true;
+        login.success = false;
+        login.qr.clear();
+        login.scan_url.clear();
+        login.state = "正在获取二维码…".into();
+        let state = Arc::clone(&self.login);
+        drop(login);
+        spawn_qr_login(state);
         cx.notify();
+    }
+
+    fn close_login(&mut self, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.login.lock().unwrap().visible = false;
+        cx.notify();
+    }
+
+    fn choose_output(&mut self, _event: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let directory = Path::new(&self.output)
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let suggested = Path::new(&self.output)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        let receiver = cx.prompt_for_new_path(&directory, suggested.as_deref());
+        let view = cx.entity();
+        cx.spawn(async move |cx| {
+            if let Ok(Ok(Some(path))) = receiver.await {
+                let _ = view.update(cx, |view, cx| {
+                    view.output = path.display().to_string();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn start_download(
@@ -164,6 +212,7 @@ impl DownloaderView {
 impl Render for DownloaderView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.snapshot.lock().unwrap().clone();
+        let login = self.login.lock().unwrap().clone();
         let percent = if snapshot.total == 0 {
             0.0
         } else {
@@ -181,12 +230,9 @@ impl Render for DownloaderView {
         } else {
             rgb(0x93a4bf)
         };
-        let login_text = if snapshot.logged_in {
-            "已登录"
-        } else {
-            "未登录"
-        };
-        let login_color = if snapshot.logged_in {
+        let logged_in = snapshot.logged_in || login.success;
+        let login_text = if logged_in { "已登录" } else { "未登录" };
+        let login_color = if logged_in {
             rgb(0x34d399)
         } else {
             rgb(0xfbbf24)
@@ -205,6 +251,97 @@ impl Render for DownloaderView {
         let url_focus = self.url_focus.clone();
         let output_focus = self.output_focus.clone();
         let threads_focus = self.threads_focus.clone();
+        let login_modal = if login.visible {
+            let qr_content = if login.qr.is_empty() {
+                "正在准备二维码…".to_owned()
+            } else {
+                login.qr.clone()
+            };
+            let state_color = if login.success {
+                rgb(0x34d399)
+            } else if login.state.contains("失败") || login.state.contains("失效") {
+                rgb(0xf87171)
+            } else {
+                rgb(0xaec4e8)
+            };
+            div()
+                .absolute()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x020617).opacity(0.78))
+                .child(
+                    div()
+                        .w(px(570.))
+                        .p(px(26.))
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .rounded_xl()
+                        .bg(rgb(0x131f35))
+                        .border_1()
+                        .border_color(rgb(0x36537d))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(div().text_xl().child("扫码登录夸克"))
+                                        .child(div().text_sm().text_color(rgb(0x7183a3)).child(
+                                            "使用夸克手机客户端扫描二维码，登录状态会自动保存",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-login")
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded_md()
+                                        .text_sm()
+                                        .text_color(rgb(0xaec4e8))
+                                        .hover(|style| style.bg(rgb(0x1a2a46)).cursor_pointer())
+                                        .on_click(cx.listener(Self::close_login))
+                                        .child("关闭"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_center()
+                                .items_center()
+                                .h(px(250.))
+                                .p(px(12.))
+                                .rounded_lg()
+                                .bg(rgb(0x0b1120))
+                                .text_color(rgb(0xf8fafc))
+                                .text_sm()
+                                .child(qr_content),
+                        )
+                        .child(div().text_sm().text_color(state_color).child(
+                            if login.state.is_empty() {
+                                "等待扫码…".to_owned()
+                            } else {
+                                login.state.clone()
+                            },
+                        ))
+                        .child(div().text_xs().text_color(rgb(0x7183a3)).child(
+                            if login.scan_url.is_empty() {
+                                "二维码将在这里显示".to_owned()
+                            } else {
+                                "二维码有效期约 5 分钟，过期后可重新打开".to_owned()
+                            },
+                        )),
+                )
+        } else {
+            div()
+        };
+
         div()
             .size_full()
             .flex()
@@ -442,7 +579,36 @@ impl Render for DownloaderView {
                                                 output_focus,
                                                 cx.listener(Self::on_output_key),
                                                 cx.listener(Self::paste_output),
-                                            )),
+                                            ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x7183a3))
+                                                        .child("可直接输入路径，也可以使用系统保存对话框"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("choose-output")
+                                                        .px(px(10.))
+                                                        .py(px(6.))
+                                                        .rounded_md()
+                                                        .border_1()
+                                                        .border_color(rgb(0x2b4165))
+                                                        .text_xs()
+                                                        .text_color(rgb(0xaec4e8))
+                                                        .hover(|style| {
+                                                            style.bg(rgb(0x1a2a46)).cursor_pointer()
+                                                        })
+                                                        .on_click(cx.listener(Self::choose_output))
+                                                        .child("选择文件"),
+                                                ),
+                                        ),
                                     )
                                     .child(
                                         div()
@@ -482,7 +648,7 @@ impl Render for DownloaderView {
                                     )
                                     .child(
                                         div()
-                                            .id("login-hint")
+                                            .id("start-login")
                                             .h(px(42.))
                                             .px(px(18.))
                                             .flex()
@@ -493,8 +659,8 @@ impl Render for DownloaderView {
                                             .border_color(rgb(0x2b4165))
                                             .text_color(rgb(0xaec4e8))
                                             .hover(|style| style.bg(rgb(0x1a2a46)).cursor_pointer())
-                                            .on_click(cx.listener(Self::show_login_hint))
-                                            .child("扫码登录说明"),
+                                            .on_click(cx.listener(Self::start_login))
+                                            .child("扫码登录"),
                                     )
                                     .child(
                                         div()
@@ -648,6 +814,7 @@ impl Render for DownloaderView {
                             .child("feiwu login · feiwu download"),
                     ),
             )
+            .child(login_modal)
     }
 }
 
@@ -828,6 +995,109 @@ fn spawn_download(snapshot: Arc<Mutex<Snapshot>>, url: String, output: PathBuf, 
     });
 }
 
+fn spawn_qr_login(state: Arc<Mutex<LoginSnapshot>>) {
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("创建 Tokio runtime 失败");
+        runtime.block_on(async move {
+            let mut login = match QrLogin::start().await {
+                Ok(login) => login,
+                Err(error) => {
+                    let mut state = state.lock().unwrap();
+                    state.busy = false;
+                    state.state = format!("获取二维码失败：{error}");
+                    return;
+                }
+            };
+            let qr = match login.render_terminal() {
+                Ok(qr) => qr,
+                Err(error) => {
+                    let mut state = state.lock().unwrap();
+                    state.busy = false;
+                    state.state = format!("生成二维码失败：{error}");
+                    return;
+                }
+            };
+            {
+                let mut state = state.lock().unwrap();
+                state.qr = qr;
+                state.scan_url = login.scan_url().to_owned();
+                state.state = "请使用夸克手机客户端扫码".into();
+            }
+
+            loop {
+                QrLogin::wait_poll_interval().await;
+                let poll = match login.poll().await {
+                    Ok(poll) => poll,
+                    Err(error) => {
+                        let mut state = state.lock().unwrap();
+                        state.busy = false;
+                        state.state = format!("轮询登录状态失败：{error}");
+                        break;
+                    }
+                };
+                match poll.state {
+                    QrState::Waiting => {
+                        state.lock().unwrap().state = "等待扫码…".into();
+                    }
+                    QrState::Scanned => {
+                        state.lock().unwrap().state = "已扫描，请在手机上确认登录…".into();
+                    }
+                    QrState::GotTicket => {
+                        let Some(ticket) = poll.ticket else {
+                            let mut state = state.lock().unwrap();
+                            state.busy = false;
+                            state.state = "登录失败：服务端没有返回票据".into();
+                            break;
+                        };
+                        state.lock().unwrap().state = "正在换取登录 Cookie…".into();
+                        match login.exchange_cookie(&ticket).await {
+                            Ok(cookie) => match save_cookie(&default_cookie_path(), &cookie) {
+                                Ok(()) => {
+                                    let mut state = state.lock().unwrap();
+                                    state.busy = false;
+                                    state.success = true;
+                                    state.state = "登录成功，Cookie 已保存".into();
+                                    break;
+                                }
+                                Err(error) => {
+                                    let mut state = state.lock().unwrap();
+                                    state.busy = false;
+                                    state.state = format!("保存 Cookie 失败：{error}");
+                                    break;
+                                }
+                            },
+                            Err(error) => {
+                                let mut state = state.lock().unwrap();
+                                state.busy = false;
+                                state.state = format!("换取 Cookie 失败：{error}");
+                                break;
+                            }
+                        }
+                    }
+                    QrState::Invalid => {
+                        let mut state = state.lock().unwrap();
+                        state.busy = false;
+                        state.state = "二维码已失效，请关闭后重新扫码".into();
+                        break;
+                    }
+                    QrState::Expired => {
+                        let mut state = state.lock().unwrap();
+                        state.busy = false;
+                        state.state = "二维码已过期，请关闭后重新扫码".into();
+                        break;
+                    }
+                    QrState::Timeout => {
+                        let mut state = state.lock().unwrap();
+                        state.busy = false;
+                        state.state = "扫码登录超时，请关闭后重新扫码".into();
+                        break;
+                    }
+                }
+            }
+        });
+    });
+}
+
 /// 启动 GPUI 窗口。带 URL 参数时会自动开始下载，否则显示可编辑表单。
 pub fn run(url: Option<String>, output: Option<PathBuf>, threads: usize) {
     let output_path = output.unwrap_or_else(|| PathBuf::from("download.bin"));
@@ -850,6 +1120,7 @@ pub fn run(url: Option<String>, output: Option<PathBuf>, threads: usize) {
         ..Snapshot::default()
     };
     let shared = Arc::new(Mutex::new(initial.clone()));
+    let login_shared = Arc::new(Mutex::new(LoginSnapshot::default()));
     if !initial_url.is_empty() {
         spawn_download(
             Arc::clone(&shared),
@@ -874,6 +1145,7 @@ pub fn run(url: Option<String>, output: Option<PathBuf>, threads: usize) {
                 let view = cx.new(|cx| {
                     DownloaderView::new(
                         Arc::clone(&shared),
+                        Arc::clone(&login_shared),
                         initial.url.clone(),
                         initial.output.clone(),
                         initial.threads,
