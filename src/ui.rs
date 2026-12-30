@@ -3,7 +3,7 @@
 //! GPUI 界面只负责任务编排和展示。下载核心、扫码协议和命令行入口都继续
 //! 复用同一套 Rust 模块，桌面端不会另写一套下载逻辑。
 
-use anyhow::{Context, Result as AnyResult};
+use anyhow::{Context as AnyhowContext, Result as AnyResult};
 use feiwu::{
     DownloadConfig, DownloadEvent, Downloader,
     qrlogin::{
@@ -176,7 +176,9 @@ struct Palette {
     text: gpui::Rgba,
     muted: gpui::Rgba,
     accent: gpui::Rgba,
+    accent_soft: gpui::Rgba,
     accent_text: gpui::Rgba,
+    success: gpui::Rgba,
     danger: gpui::Rgba,
 }
 
@@ -191,7 +193,9 @@ impl Palette {
             text: rgb(0xf8f3e5),
             muted: rgb(0xbab4aa),
             accent: rgb(0xd9774b),
+            accent_soft: rgba(0xd9774b24),
             accent_text: rgb(0xffffff),
+            success: rgb(0x66c39b),
             danger: rgb(0xf28b82),
         }
     }
@@ -206,7 +210,9 @@ impl Palette {
             text: rgb(0x403f3f),
             muted: rgb(0x81786d),
             accent: rgb(0xc45e36),
+            accent_soft: rgba(0xc45e3622),
             accent_text: rgb(0xffffff),
+            success: rgb(0x2e8b67),
             danger: rgb(0xb7443a),
         }
     }
@@ -524,10 +530,10 @@ impl Render for DownloaderView {
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(252.))
+                    .w(px(236.))
                     .h_full()
-                    .p(px(16.))
-                    .gap_3()
+                    .p(px(20.))
+                    .gap_4()
                     .bg(palette.sidebar)
                     .border_r_1()
                     .border_color(palette.border)
@@ -536,33 +542,42 @@ impl Render for DownloaderView {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .px(px(4.))
                             .child(
                                 div()
                                     .w(px(34.))
                                     .h(px(34.))
-                                    .rounded_md()
+                                    .rounded_lg()
                                     .overflow_hidden()
+                                    .shadow_sm()
                                     .child(img("icon.png").size(px(34.))),
                             )
                             .child(
                                 div()
                                     .text_lg()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child("飞舞"),
                             ),
                     )
-                    .child(div().h(px(14.)).border_b_1().border_color(palette.border))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .px(px(4.))
+                            .child("夸克下载"),
+                    )
+                    .child(div().h(px(1.)).w_full().bg(palette.border))
                     .child(
                         div()
                             .id("nav-tasks")
                             .flex()
                             .items_center()
                             .gap_3()
-                            .h(px(40.))
+                            .h(px(44.))
                             .px(px(10.))
                             .rounded_lg()
                             .bg(if active_page == Page::Tasks {
-                                palette.surface_alt
+                                palette.accent_soft
                             } else {
                                 palette.sidebar
                             })
@@ -571,9 +586,28 @@ impl Render for DownloaderView {
                             } else {
                                 palette.muted
                             })
-                            .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
+                            .hover(|style| style.bg(palette.accent_soft).cursor_pointer())
                             .on_click(cx.listener(Self::show_tasks))
-                            .child(div().w(px(22.)).text_lg().child("↓"))
+                            .child(
+                                div()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .bg(if active_page == Page::Tasks {
+                                        palette.accent
+                                    } else {
+                                        palette.surface_alt
+                                    })
+                                    .text_color(if active_page == Page::Tasks {
+                                        palette.accent_text
+                                    } else {
+                                        palette.muted
+                                    })
+                                    .child("↓"),
+                            )
                             .child("下载任务"),
                     )
                     .child(
@@ -582,11 +616,11 @@ impl Render for DownloaderView {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .h(px(40.))
+                            .h(px(44.))
                             .px(px(10.))
                             .rounded_lg()
                             .bg(if active_page == Page::History {
-                                palette.surface_alt
+                                palette.accent_soft
                             } else {
                                 palette.sidebar
                             })
@@ -595,9 +629,28 @@ impl Render for DownloaderView {
                             } else {
                                 palette.muted
                             })
-                            .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
+                            .hover(|style| style.bg(palette.accent_soft).cursor_pointer())
                             .on_click(cx.listener(Self::show_history))
-                            .child(div().w(px(22.)).text_lg().child("◷"))
+                            .child(
+                                div()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .bg(if active_page == Page::History {
+                                        palette.accent
+                                    } else {
+                                        palette.surface_alt
+                                    })
+                                    .text_color(if active_page == Page::History {
+                                        palette.accent_text
+                                    } else {
+                                        palette.muted
+                                    })
+                                    .child("◷"),
+                            )
                             .child("下载记录"),
                     )
                     .child(div().flex_1())
@@ -607,8 +660,8 @@ impl Render for DownloaderView {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .p(px(9.))
-                            .rounded_lg()
+                            .p(px(10.))
+                            .rounded_xl()
                             .bg(palette.surface)
                             .border_1()
                             .border_color(palette.border)
@@ -617,11 +670,11 @@ impl Render for DownloaderView {
                             .on_click(cx.listener(Self::toggle_user_menu))
                             .child(
                                 div()
-                                    .w(px(32.))
-                                    .h(px(32.))
+                                    .w(px(34.))
+                                    .h(px(34.))
                                     .rounded_full()
                                     .overflow_hidden()
-                                    .child(img(avatar_source).size(px(32.))),
+                                    .child(img(avatar_source).size(px(34.))),
                             )
                             .child(
                                 div()
@@ -661,7 +714,7 @@ impl DownloaderView {
         let state_color = if snapshot.state.starts_with("错误") {
             palette.danger
         } else if snapshot.state == "已完成" {
-            rgb(0x4bbf8b)
+            palette.success
         } else {
             palette.muted
         };
@@ -679,25 +732,43 @@ impl DownloaderView {
         div()
             .flex()
             .flex_col()
-            .gap_4()
-            .p(px(32.))
+            .gap_5()
+            .p(px(44.))
             .child(
                 div()
-                    .text_2xl()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("下载任务"),
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("下载任务"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.muted)
+                            .child("粘贴夸克链接，选择保存文件夹，剩下的交给飞舞。"),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .p(px(20.))
-                    .rounded_xl()
+                    .gap_4()
+                    .p(px(24.))
+                    .rounded_lg()
                     .bg(palette.surface)
                     .border_1()
                     .border_color(palette.border)
                     .shadow_sm()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("新建下载"),
+                    )
                     .child(field_label("夸克链接", palette))
                     .child(input_box(
                         "url-input",
@@ -737,7 +808,7 @@ impl DownloaderView {
                                 div()
                                     .text_sm()
                                     .text_color(palette.muted)
-                                    .child(format!("并发数  {}", self.settings.threads)),
+                                    .child(format!("{} 路并发", self.settings.threads)),
                             )
                             .child(
                                 div()
@@ -761,9 +832,9 @@ impl DownloaderView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .p(px(20.))
-                    .rounded_xl()
+                    .gap_4()
+                    .p(px(24.))
+                    .rounded_lg()
                     .bg(palette.surface)
                     .border_1()
                     .border_color(palette.border)
@@ -799,7 +870,7 @@ impl DownloaderView {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(div().text_sm().text_color(palette.muted).child("输出文件"))
+                            .child(div().text_sm().text_color(palette.muted).child("保存位置"))
                             .child(div().text_sm().child(output_file)),
                     )
                     .child(
@@ -884,7 +955,7 @@ impl DownloaderView {
                             div()
                                 .text_sm()
                                 .text_color(if item.status == "已完成" {
-                                    rgb(0x4bbf8b)
+                                    palette.success
                                 } else {
                                     palette.danger
                                 })
@@ -895,13 +966,25 @@ impl DownloaderView {
         div()
             .flex()
             .flex_col()
-            .gap_4()
-            .p(px(32.))
+            .gap_5()
+            .p(px(44.))
             .child(
                 div()
-                    .text_2xl()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("下载记录"),
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("下载记录"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.muted)
+                            .child("已完成的文件会出现在这里。"),
+                    ),
             )
             .child(records)
     }
@@ -955,13 +1038,25 @@ impl DownloaderView {
         div()
             .flex()
             .flex_col()
-            .gap_4()
-            .p(px(32.))
+            .gap_5()
+            .p(px(44.))
             .child(
                 div()
-                    .text_2xl()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("设置"),
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("设置"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.muted)
+                            .child("调整外观和下载习惯，设置会自动保存。"),
+                    ),
             )
             .child(
                 settings_section("外观", palette).child(div().flex().gap_2().children([
@@ -1169,14 +1264,14 @@ fn render_login_modal(
         .flex()
         .items_center()
         .justify_center()
-        .bg(rgba(0x00000099))
+        .bg(rgba(0x00000066))
         .child(
             div()
-                .w(px(570.))
-                .p(px(26.))
+                .w(px(520.))
+                .p(px(28.))
                 .flex()
                 .flex_col()
-                .gap_4()
+                .gap_5()
                 .rounded_xl()
                 .bg(palette.surface)
                 .border_1()
@@ -1185,48 +1280,78 @@ fn render_login_modal(
                     div()
                         .flex()
                         .justify_between()
-                        .items_center()
-                        .child(div().text_xl().child("扫码登录夸克"))
+                        .items_start()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child("扫码登录夸克"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(palette.muted)
+                                        .child("使用夸克 App 扫描二维码"),
+                                ),
+                        )
                         .child(
                             div()
                                 .id("close-login")
-                                .px(px(10.))
-                                .py(px(6.))
-                                .rounded_md()
-                                .text_sm()
+                                .w(px(28.))
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .text_lg()
                                 .text_color(palette.muted)
                                 .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
                                 .on_click(cx.listener(DownloaderView::close_login))
-                                .child("关闭"),
+                                .child("×"),
                         ),
                 )
                 .child(
                     div()
-                        .h(px(360.))
+                        .h(px(350.))
                         .w_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .p(px(14.))
+                        .p(px(22.))
                         .rounded_xl()
-                        .bg(palette.background)
-                        .child(qr_visual),
+                        .bg(palette.surface_alt)
+                        .child(
+                            div()
+                                .p(px(24.))
+                                .rounded_xl()
+                                .bg(rgb(0xffffff))
+                                .shadow_md()
+                                .child(qr_visual),
+                        ),
                 )
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(state_color)
-                        .child(if login.state.is_empty() {
-                            "等待扫码…".to_owned()
-                        } else {
-                            login.state.clone()
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child("二维码有效期约 5 分钟"),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_sm().text_color(state_color).child(
+                            if login.state.is_empty() {
+                                "等待扫码…".to_owned()
+                            } else {
+                                login.state.clone()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .child("有效期约 5 分钟"),
+                        ),
                 ),
         )
 }
@@ -1296,8 +1421,9 @@ fn input_box(
         .key_context("feiwu-input")
         .track_focus(&focus)
         .w_full()
-        .h(px(42.))
-        .p(px(11.))
+        .h(px(46.))
+        .px(px(13.))
+        .py(px(12.))
         .rounded_lg()
         .bg(palette.surface_alt)
         .border_1()
@@ -1313,10 +1439,12 @@ fn button(id: &'static str, label: &str, palette: &Palette) -> gpui::Stateful<gp
     div()
         .id(id)
         .px(px(16.))
-        .py(px(10.))
-        .rounded_lg()
+        .py(px(11.))
+        .rounded_md()
         .bg(palette.surface_alt)
         .text_color(palette.text)
+        .text_sm()
+        .font_weight(gpui::FontWeight::MEDIUM)
         .border_1()
         .border_color(palette.border)
         .shadow_sm()
