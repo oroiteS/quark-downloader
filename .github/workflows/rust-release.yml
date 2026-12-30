@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   pull_request:
   push:
+    branches: ["refactor/rust-gpui"]
     tags: ["v*"]
 
 permissions:
@@ -42,9 +43,45 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libx11-xcb-dev libxkbcommon-dev libwayland-dev libvulkan-dev
       - name: Build GPUI desktop binary
         run: cargo build --release --features gui
-      - name: Upload desktop artifact
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          tar -czf dist/feiwu-linux-x86_64.tar.gz -C target/release feiwu
+          cp LICENSE dist/LICENSE
+      - name: Package macOS application and DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p dist/feiwu.app/Contents/MacOS dist/feiwu.app/Contents/Resources
+          cp target/release/feiwu dist/feiwu.app/Contents/MacOS/feiwu
+          cp LICENSE dist/feiwu.app/Contents/Resources/LICENSE
+          cat > dist/feiwu.app/Contents/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>feiwu</string>
+            <key>CFBundleIdentifier</key><string>com.oroites.feiwu</string>
+            <key>CFBundleName</key><string>飞舞</string>
+            <key>CFBundleDisplayName</key><string>飞舞</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.2.0</string>
+            <key>CFBundleVersion</key><string>0.2.0</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+          </dict></plist>
+          PLIST
+          chmod +x dist/feiwu.app/Contents/MacOS/feiwu
+          hdiutil create -volname Feiwu -srcfolder dist/feiwu.app -ov -format UDZO dist/feiwu-macos.dmg
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/feiwu.exe dist/feiwu.exe
+          Copy-Item LICENSE dist/LICENSE
+          Compress-Archive -Path dist/feiwu.exe,dist/LICENSE -DestinationPath dist/feiwu-windows-x86_64.zip -Force
+      - name: Upload packaged desktop artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: |
-            target/release/feiwu*
+          path: dist/*
