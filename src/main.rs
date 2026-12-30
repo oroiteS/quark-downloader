@@ -182,6 +182,7 @@ async fn run_download(
                     threads,
                     cookie,
                     pause: None,
+                    cancel: None,
                 },
                 sender,
             )

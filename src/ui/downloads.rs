@@ -58,6 +58,9 @@ impl DownloadBatch {
             snapshot,
             async |job: Job| {
                 // 取得任务名额后再解析临时地址，避免排队时过期。
+                if job.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(feiwu::Cancelled.into());
+                }
                 let url = cloud.download_url(&source, &job.item.file).await?;
                 let cookie = cookie
                     .as_deref()
@@ -71,6 +74,7 @@ impl DownloadBatch {
                             threads: job.connections,
                             cookie,
                             pause: Some(job.pause),
+                            cancel: Some(job.cancel),
                         },
                         job.events,
                     )

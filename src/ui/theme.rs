@@ -135,6 +135,9 @@ pub(super) fn icon_asset(name: &str) -> Option<Vec<u8>> {
         "drive" => "M6 18a4 4 0 0 1 0-8 6 6 0 0 1 12-1 4.5 4.5 0 0 1 0 9z",
         "qr" => "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h4m-7 4h3m4 0v-1",
         "menu" => "m8 9 4-4 4 4m-8 6 4 4 4-4",
+        "pause" => "M8 5v14M16 5v14",
+        "play" => "M7 5l12 7-12 7z",
+        "more" => "M5 12h1.5M11.25 12h1.5M17.5 12h1.5",
         _ => return None,
     };
     Some(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path stroke="black" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).into_bytes())

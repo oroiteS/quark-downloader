@@ -1,13 +1,18 @@
 use super::*;
-use crate::cloud::File;
+use crate::{
+    Cancelled,
+    cloud::File,
+    downloader::{qmeta_path, qmeta_tmp_path},
+};
 use anyhow::bail;
 use std::{
-    path::PathBuf,
+    fs,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
 use tokio::sync::{Barrier, Notify};
 
-fn make_plan(names: &[(&str, Option<u64>)]) -> Plan {
+fn make_plan_in(dir: &Path, names: &[(&str, Option<u64>)]) -> Plan {
     Plan {
         files: names
             .iter()
@@ -16,12 +21,16 @@ fn make_plan(names: &[(&str, Option<u64>)]) -> Plan {
                 file.size = *size;
                 PlannedFile {
                     file,
-                    output: PathBuf::from("/downloads").join(name),
+                    output: dir.join(name),
                 }
             })
             .collect(),
         errors: Vec::new(),
     }
+}
+
+fn make_plan(names: &[(&str, Option<u64>)]) -> Plan {
+    make_plan_in(Path::new("/downloads"), names)
 }
 
 #[test]
@@ -103,14 +112,14 @@ async fn queue_respects_concurrent_task_limit_and_runs_in_parallel() {
     assert_eq!(recorded.len(), 4);
     let final_state = state.lock().unwrap();
     assert_eq!(final_state.phase, Phase::Completed);
-    assert_eq!(final_state.completed, 4);
-    assert_eq!(final_state.failed, 0);
-    assert_eq!(final_state.written, 400);
-    assert_eq!(final_state.total, 400);
+    assert_eq!(final_state.completed(), 4);
+    assert_eq!(final_state.failed(), 0);
+    assert_eq!(final_state.written(), 400);
+    assert_eq!(final_state.total(), 400);
     let log_text = final_state.logs.text();
     assert!(log_text.contains("[INFO]"));
     assert!(log_text.contains("分片规划"));
-    assert!(log_text.contains("队列结束：4 个完成，0 个失败"));
+    assert!(log_text.contains("队列结束：4 个完成，0 个失败，0 个取消"));
 }
 
 #[tokio::test]
@@ -166,8 +175,8 @@ async fn failures_and_retries_log_levels_and_do_not_block_other_files() {
     assert_eq!(recorded.len(), 1);
     let final_state = state.lock().unwrap();
     assert_eq!(final_state.phase, Phase::Partial);
-    assert_eq!(final_state.completed, 1);
-    assert_eq!(final_state.failed, 1);
+    assert_eq!(final_state.completed(), 1);
+    assert_eq!(final_state.failed(), 1);
     assert_eq!(final_state.progress(), Some(1.0));
     let log_text = final_state.logs.text();
     assert!(log_text.contains("[WARN]"));
@@ -235,4 +244,162 @@ async fn pause_prevents_starting_queued_files_until_resumed() {
     let log_text = final_state.logs.text();
     assert!(log_text.contains("下载已暂停"));
     assert!(log_text.contains("下载已继续"));
+}
+
+#[tokio::test]
+async fn single_task_pause_lets_queued_task_start_and_resume_finishes_both() {
+    let plan = make_plan(&[("first.bin", Some(50)), ("second.bin", Some(50))]);
+    let state = Arc::new(Mutex::new(DownloadState::default()));
+    state.lock().unwrap().prepare(
+        PathBuf::from("/downloads"),
+        Limits {
+            connections: 4,
+            concurrent_tasks: 1,
+        },
+        2,
+    );
+
+    let first_started = Arc::new(Notify::new());
+    let second_done = Arc::new(Notify::new());
+
+    let driver_state = Arc::clone(&state);
+    let driver_first_started = Arc::clone(&first_started);
+    let driver_second_done = Arc::clone(&second_done);
+
+    let driver = tokio::spawn(async move {
+        driver_first_started.notified().await;
+        let first_id = driver_state.lock().unwrap().tasks[0].id;
+        driver_state.lock().unwrap().pause_tasks(&[first_id]);
+        // 单独暂停第一个任务后，第二个排队任务应自动补位完成。
+        driver_second_done.notified().await;
+        driver_state.lock().unwrap().resume_tasks(&[first_id]);
+    });
+
+    run_queue(
+        plan,
+        &state,
+        async |job: Job| {
+            if job.item.file.name == "first.bin" {
+                first_started.notify_one();
+                while !job.pause.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                while job.pause.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } else {
+                second_done.notify_one();
+            }
+            Ok(DownloadResult {
+                output: job.item.output,
+                total: 50,
+                segments: 1,
+            })
+        },
+        |_| {},
+    )
+    .await;
+
+    driver.await.unwrap();
+    let final_state = state.lock().unwrap();
+    assert_eq!(final_state.phase, Phase::Completed);
+    assert_eq!(final_state.completed(), 2);
+}
+
+#[tokio::test]
+async fn cancel_running_task_cleans_local_files_and_marks_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = make_plan_in(dir.path(), &[("cancel.mp4", Some(1024))]);
+    let target = dir.path().join("cancel.mp4");
+    let meta = qmeta_path(&target);
+    let tmp = qmeta_tmp_path(&target);
+
+    let state = Arc::new(Mutex::new(DownloadState::default()));
+    state
+        .lock()
+        .unwrap()
+        .prepare(dir.path().to_path_buf(), Limits::default(), 1);
+
+    let started = Arc::new(Notify::new());
+    let driver_state = Arc::clone(&state);
+    let driver_started = Arc::clone(&started);
+
+    let driver = tokio::spawn(async move {
+        driver_started.notified().await;
+        let id = driver_state.lock().unwrap().tasks[0].id;
+        driver_state.lock().unwrap().cancel_tasks(&[id]);
+    });
+
+    run_queue(
+        plan,
+        &state,
+        async |job: Job| {
+            fs::write(&job.item.output, vec![0u8; 512]).unwrap();
+            fs::write(qmeta_path(&job.item.output), b"ledger").unwrap();
+            fs::write(qmeta_tmp_path(&job.item.output), b"tmp").unwrap();
+            started.notify_one();
+            while !job.cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(Cancelled.into())
+        },
+        |_| panic!("cancelled task must not be recorded as completed"),
+    )
+    .await;
+
+    driver.await.unwrap();
+    assert!(!target.exists());
+    assert!(!meta.exists());
+    assert!(!tmp.exists());
+    let final_state = state.lock().unwrap();
+    assert_eq!(final_state.phase, Phase::Cancelled);
+    assert_eq!(final_state.tasks[0].status, TaskStatus::Cancelled);
+    let logs = final_state.logs.text();
+    assert!(logs.contains("已请求取消"));
+    assert!(logs.contains("本地残留"));
+}
+
+#[tokio::test]
+async fn delete_local_removes_files_while_remove_record_keeps_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = make_plan_in(
+        dir.path(),
+        &[("keep.mp4", Some(64)), ("drop.mp4", Some(64))],
+    );
+    let keep_path = dir.path().join("keep.mp4");
+    let drop_path = dir.path().join("drop.mp4");
+
+    let state = Mutex::new(DownloadState::default());
+    state
+        .lock()
+        .unwrap()
+        .prepare(dir.path().to_path_buf(), Limits::default(), 2);
+
+    run_queue(
+        plan,
+        &state,
+        async |job: Job| {
+            fs::write(&job.item.output, vec![1u8; 64]).unwrap();
+            Ok(DownloadResult {
+                output: job.item.output,
+                total: 64,
+                segments: 1,
+            })
+        },
+        |_| {},
+    )
+    .await;
+
+    let (keep_id, drop_id) = {
+        let s = state.lock().unwrap();
+        (s.tasks[0].id, s.tasks[1].id)
+    };
+    state.lock().unwrap().remove_task_records(&[keep_id]);
+    assert!(keep_path.exists());
+    assert_eq!(state.lock().unwrap().tasks.len(), 1);
+
+    state.lock().unwrap().delete_local_tasks(&[drop_id]);
+    assert!(!drop_path.exists());
+    assert!(state.lock().unwrap().tasks.is_empty());
+    assert_eq!(state.lock().unwrap().phase, Phase::Idle);
 }

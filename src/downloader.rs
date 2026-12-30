@@ -21,6 +21,17 @@ use tokio::{sync::mpsc, task::JoinSet, time::sleep};
 
 const MAX_RETRIES: u32 = 7;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("下载已取消")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
 #[derive(Debug, Clone)]
 pub struct DownloadConfig {
     pub url: String,
@@ -28,6 +39,7 @@ pub struct DownloadConfig {
     pub threads: usize,
     pub cookie: Option<String>,
     pub pause: Option<Arc<AtomicBool>>,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,12 +133,26 @@ impl Transfer {
         Ok(())
     }
 
-    async fn wait_if_paused(&self) {
+    fn is_cancelled(&self) -> bool {
+        is_cancelled(&self.config.cancel)
+    }
+
+    async fn wait_if_paused(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(Cancelled.into());
+        }
         if let Some(pause) = &self.config.pause {
             while pause.load(Ordering::Relaxed) {
-                sleep(Duration::from_millis(150)).await;
+                if self.is_cancelled() {
+                    return Err(Cancelled.into());
+                }
+                sleep(Duration::from_millis(120)).await;
             }
         }
+        if self.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        Ok(())
     }
 }
 
@@ -151,7 +177,17 @@ impl Downloader {
             config.threads > 0 && !config.url.is_empty(),
             "URL 和线程数必须有效"
         );
-        let info = probe(&self.client, &config.url, config.cookie.as_deref()).await?;
+        if is_cancelled(&config.cancel) {
+            return Err(Cancelled.into());
+        }
+        let info = tokio::select! {
+            biased;
+            _ = wait_cancelled(config.cancel.as_deref()) => return Err(Cancelled.into()),
+            result = probe(&self.client, &config.url, config.cookie.as_deref()) => result?,
+        };
+        if is_cancelled(&config.cancel) {
+            return Err(Cancelled.into());
+        }
         let total = info.total;
         let ranged = info.accepts_ranges;
         let segments = if ranged || total == 0 {
@@ -232,20 +268,33 @@ impl Downloader {
             });
         }
         let mut failure = None;
-        while let Some(worker) = workers.join_next().await {
-            match worker {
-                Ok(Ok(())) => continue,
-                Ok(Err(error)) => failure = Some(error),
-                Err(error) => failure = Some(anyhow!("分片任务中断：{error}")),
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(transfer.config.cancel.as_deref()) => {
+                    failure = Some(Cancelled.into());
+                    workers.shutdown().await;
+                    break;
+                }
+                worker = workers.join_next() => {
+                    let Some(worker) = worker else { break };
+                    match worker {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(error)) => failure = Some(error),
+                        Err(error) => failure = Some(anyhow!("分片任务中断：{error}")),
+                    }
+                    // 先等所有分片停止写入，再保存最终断点并让下一个文件使用任务名额。
+                    workers.shutdown().await;
+                    break;
+                }
             }
-            // 先等所有分片停止写入，再保存最终断点并让下一个文件使用任务名额。
-            workers.shutdown().await;
-            break;
         }
         let writer = transfer.writer.lock().unwrap();
         transfer.progress(&writer);
         if failure.is_some() || writer.written != total {
-            qmeta::save(&transfer.meta_path, &writer.meta, &transfer.segments)?;
+            if total > 0 && writer.written > 0 {
+                let _ = qmeta::save(&transfer.meta_path, &writer.meta, &transfer.segments);
+            }
             return Err(failure.unwrap_or_else(|| anyhow!("下载结束但仍有未完成分片")));
         }
         fs::remove_file(&transfer.meta_path).ok();
@@ -265,7 +314,7 @@ impl Downloader {
     ) -> Result<()> {
         let config = &transfer.config;
         for attempt in 0..=MAX_RETRIES {
-            transfer.wait_if_paused().await;
+            transfer.wait_if_paused().await?;
             let mut request = self.client.get(&config.url);
             if ranged {
                 request = request.header(
@@ -300,13 +349,13 @@ impl Downloader {
                         );
                     }
                     loop {
-                        transfer.wait_if_paused().await;
+                        transfer.wait_if_paused().await?;
                         match response.chunk().await {
                             Ok(Some(chunk)) => {
                                 if chunk.is_empty() {
                                     continue;
                                 }
-                                transfer.wait_if_paused().await;
+                                transfer.wait_if_paused().await?;
                                 transfer.write_chunk(segment, offset, &chunk)?;
                                 offset += chunk.len() as u64;
                                 if offset == segment.len() {
@@ -379,8 +428,27 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_millis((150u64.saturating_mul(1u64 << attempt.min(6))).min(5_000))
 }
 
-fn qmeta_path(output: &Path) -> PathBuf {
+pub fn qmeta_path(output: &Path) -> PathBuf {
     PathBuf::from(format!("{}.qmeta", output.display()))
+}
+
+pub fn qmeta_tmp_path(output: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.qmeta.tmp", output.display()))
+}
+
+fn is_cancelled(flag: &Option<Arc<AtomicBool>>) -> bool {
+    flag.as_ref()
+        .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+}
+
+async fn wait_cancelled(flag: Option<&AtomicBool>) {
+    let Some(cancel) = flag else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    while !cancel.load(Ordering::Relaxed) {
+        sleep(Duration::from_millis(120)).await;
+    }
 }
 
 fn load_or_reset(

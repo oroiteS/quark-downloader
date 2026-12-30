@@ -19,7 +19,7 @@ use feiwu::{
         AccountInfo, QrLogin, QrState, default_cookie_path, fetch_account_info, fetch_capacity,
         load_cookie, save_cookie,
     },
-    queue::{DownloadState as Snapshot, Limits, Phase, TASK_CHOICES},
+    queue::{DownloadState as Snapshot, Limits, Phase, TASK_CHOICES, TaskEntry, TaskStatus},
     run_log::{Level, format_bytes},
 };
 use files::Browser;
@@ -29,11 +29,13 @@ use gpui::{
     Image, ImageFormat, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, PathPromptOptions, Pixels, Point, ScrollHandle, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds,
-    WindowOptions, actions, div, fill, img, prelude::*, px, relative, rgb, size,
+    WindowOptions, actions, anchored, deferred, div, fill, img, prelude::*, px, relative, rgb,
+    size,
 };
 use qrcode::QrCode;
 use std::{
     borrow::Cow,
+    collections::BTreeSet,
     fs,
     ops::Range,
     path::{Path, PathBuf},
@@ -837,6 +839,12 @@ impl Render for TextInput {
     }
 }
 
+#[derive(Clone)]
+struct TaskContextMenu {
+    position: Point<Pixels>,
+    targets: Vec<u64>,
+}
+
 struct DownloaderView {
     snapshot: Arc<Mutex<Snapshot>>,
     login: Arc<Mutex<LoginSnapshot>>,
@@ -850,6 +858,10 @@ struct DownloaderView {
     user_menu_open: bool,
     thread_menu_open: bool,
     confirm_clear: bool,
+    confirm_delete_tasks: Vec<u64>,
+    selected_tasks: BTreeSet<u64>,
+    task_anchor: Option<u64>,
+    task_menu: Option<TaskContextMenu>,
     home_tab: HomeTab,
     logs_copied_at: Option<Instant>,
     log_scroll: ScrollHandle,
@@ -881,6 +893,10 @@ impl DownloaderView {
             user_menu_open: false,
             thread_menu_open: false,
             confirm_clear: false,
+            confirm_delete_tasks: Vec::new(),
+            selected_tasks: BTreeSet::new(),
+            task_anchor: None,
+            task_menu: None,
             home_tab: HomeTab::Share,
             logs_copied_at: None,
             log_scroll: ScrollHandle::new(),
@@ -1045,6 +1061,8 @@ impl Render for DownloaderView {
         }
         if self.page != Page::Tasks {
             self.confirm_clear = false;
+            self.confirm_delete_tasks.clear();
+            self.task_menu = None;
         }
         let page_content = match self.page {
             Page::Home => self.render_home(&login, &snapshot, p, cx),
@@ -1137,6 +1155,8 @@ impl Render for DownloaderView {
                         view.user_menu_open = false;
                         view.thread_menu_open = false;
                         view.confirm_clear = false;
+                        view.confirm_delete_tasks.clear();
+                        view.task_menu = None;
                         cx.notify();
                     }
                     "enter"
@@ -1171,6 +1191,12 @@ impl Render for DownloaderView {
             .when(self.user_menu_open, |el| {
                 el.child(render_user_menu(&login, p, cx))
             })
+            .when_some(
+                (self.page == Page::Tasks)
+                    .then(|| self.task_menu.clone())
+                    .flatten(),
+                |el, menu| el.child(self.render_task_menu(&menu, &snapshot, p, cx)),
+            )
     }
 }
 
@@ -1542,6 +1568,33 @@ fn open_path(path: &Path) {
     let _ = Command::new("explorer").arg(path).spawn();
     #[cfg(target_os = "linux")]
     let _ = Command::new("xdg-open").arg(path).spawn();
+}
+
+fn reveal_path(path: &Path) {
+    let exists = path.exists();
+    let fallback = path.parent().unwrap_or(path);
+    #[cfg(target_os = "macos")]
+    {
+        if exists {
+            let _ = Command::new("open").arg("-R").arg(path).spawn();
+        } else {
+            let _ = Command::new("open").arg(fallback).spawn();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if exists {
+            let _ = Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        } else {
+            let _ = Command::new("explorer").arg(fallback).spawn();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(fallback).spawn();
+    }
 }
 
 fn account_profile_path() -> PathBuf {
