@@ -21,3 +21,8 @@ gui = ["dep:gpui"]
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[patch.crates-io]
+# GPUI 0.2.2 仍依赖 xattr 0.2.3。该版本在新 Linux libc 中引用已移除的
+# ENOATTR，vendor 版只做 Linux/Android 的 ENODATA 兼容映射。
+xattr = { path = "vendor/xattr" }
