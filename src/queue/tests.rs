@@ -260,45 +260,65 @@ async fn single_task_pause_lets_queued_task_start_and_resume_finishes_both() {
     );
 
     let first_started = Arc::new(Notify::new());
+    let first_paused = Arc::new(Notify::new());
     let second_done = Arc::new(Notify::new());
 
     let driver_state = Arc::clone(&state);
     let driver_first_started = Arc::clone(&first_started);
+    let driver_first_paused = Arc::clone(&first_paused);
     let driver_second_done = Arc::clone(&second_done);
 
     let driver = tokio::spawn(async move {
         driver_first_started.notified().await;
         let first_id = driver_state.lock().unwrap().tasks[0].id;
         driver_state.lock().unwrap().pause_tasks(&[first_id]);
-        // 单独暂停第一个任务后，第二个排队任务应自动补位完成。
+        // 等第一个任务确实观察到暂停标志、且第二个排队任务自动补位完成后，再恢复第一个任务。
+        driver_first_paused.notified().await;
         driver_second_done.notified().await;
         driver_state.lock().unwrap().resume_tasks(&[first_id]);
     });
 
-    run_queue(
-        plan,
-        &state,
-        async |job: Job| {
-            if job.item.file.name == "first.bin" {
-                first_started.notify_one();
-                while !job.pause.load(Ordering::Relaxed) {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+    let finished = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_queue(
+            plan,
+            &state,
+            async |job: Job| {
+                if job.item.file.name == "first.bin" {
+                    first_started.notify_one();
+                    while !job.pause.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    first_paused.notify_one();
+                    while job.pause.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                } else {
+                    second_done.notify_one();
                 }
-                while job.pause.load(Ordering::Relaxed) {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            } else {
-                second_done.notify_one();
-            }
-            Ok(DownloadResult {
-                output: job.item.output,
-                total: 50,
-                segments: 1,
-            })
-        },
-        |_| {},
+                Ok(DownloadResult {
+                    output: job.item.output,
+                    total: 50,
+                    segments: 1,
+                })
+            },
+            |_| {},
+        ),
     )
     .await;
+    if finished.is_err() {
+        let s = state.lock().unwrap();
+        let summary: Vec<_> = s
+            .tasks
+            .iter()
+            .map(|t| (t.id, t.name.clone(), t.status))
+            .collect();
+        panic!(
+            "single_task_pause timed out: phase={:?}, tasks={summary:?}, logs={}",
+            s.phase,
+            s.logs.text()
+        );
+    }
 
     driver.await.unwrap();
     let final_state = state.lock().unwrap();

@@ -110,7 +110,8 @@ pub async fn run_queue(
         }
         tokio::select! {
             Some((id, result)) = running.next(), if !running.is_empty() => {
-                if let Some(completed) = snapshot.lock().unwrap().finish_task(id, &result) {
+                let completed = snapshot.lock().unwrap().finish_task(id, &result);
+                if let Some(completed) = completed {
                     record(&completed);
                 }
             }
