@@ -28,6 +28,7 @@ struct Snapshot {
     written: u64,
     total: u64,
     state: String,
+    logged_in: bool,
 }
 
 struct DownloaderView {
@@ -38,6 +39,7 @@ struct DownloaderView {
     url_focus: FocusHandle,
     output_focus: FocusHandle,
     threads_focus: FocusHandle,
+    active_tab: String,
 }
 
 impl DownloaderView {
@@ -56,6 +58,7 @@ impl DownloaderView {
             url_focus: cx.focus_handle(),
             output_focus: cx.focus_handle(),
             threads_focus: cx.focus_handle(),
+            active_tab: "下载任务".into(),
         }
     }
 
@@ -107,6 +110,16 @@ impl DownloaderView {
         }
     }
 
+    fn show_login_hint(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.snapshot.lock().unwrap().state = "请在终端运行 feiwu login 完成扫码登录".into();
+        cx.notify();
+    }
+
     fn start_download(
         &mut self,
         _event: &ClickEvent,
@@ -156,91 +169,555 @@ impl Render for DownloaderView {
         } else {
             snapshot.written as f64 * 100.0 / snapshot.total as f64
         };
+        let progress_width = if snapshot.total == 0 {
+            0.0
+        } else {
+            (percent as f32 * 4.0).min(400.0)
+        };
+        let state_color = if snapshot.state.starts_with("error") {
+            rgb(0xf87171)
+        } else if matches!(snapshot.state.as_str(), "done") {
+            rgb(0x34d399)
+        } else {
+            rgb(0x93a4bf)
+        };
+        let login_text = if snapshot.logged_in {
+            "已登录"
+        } else {
+            "未登录"
+        };
+        let login_color = if snapshot.logged_in {
+            rgb(0x34d399)
+        } else {
+            rgb(0xfbbf24)
+        };
+        let active_tab = self.active_tab.clone();
         let url_focus = self.url_focus.clone();
         let output_focus = self.output_focus.clone();
         let threads_focus = self.threads_focus.clone();
         div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p(px(24.))
             .size_full()
-            .bg(rgb(0x111827))
-            .text_color(rgb(0xf3f4f6))
-            .child(div().text_xl().child("飞舞 · Rust + GPUI"))
+            .flex()
+            .bg(rgb(0x0b1120))
+            .text_color(rgb(0xf8fafc))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(0x9ca3af))
-                    .child("输入夸克直链后点击开始下载。扫码登录请在终端运行 feiwu login。"),
-            )
-            .child(div().text_sm().child("直链"))
-            .child(input_box(
-                "url-input",
-                &self.url,
-                "粘贴分享直链或文件直链",
-                url_focus,
-                cx.listener(Self::on_url_key),
-                cx.listener(Self::paste_url),
-            ))
-            .child(div().text_sm().child("输出路径"))
-            .child(input_box(
-                "output-input",
-                &self.output,
-                "download.bin",
-                output_focus,
-                cx.listener(Self::on_output_key),
-                cx.listener(Self::paste_output),
-            ))
-            .child(div().text_sm().child("并发数"))
-            .child(input_box(
-                "threads-input",
-                &self.threads,
-                "32",
-                threads_focus,
-                cx.listener(Self::on_threads_key),
-                cx.listener(Self::paste_threads),
-            ))
-            .child(
-                div()
-                    .id("start-download")
-                    .w(px(180.))
-                    .h(px(36.))
-                    .p(px(8.))
-                    .rounded_md()
-                    .bg(rgb(0x2563eb))
-                    .hover(|style| style.bg(rgb(0x1d4ed8)).cursor_pointer())
-                    .on_click(cx.listener(Self::start_download))
-                    .child("开始下载"),
-            )
-            .child(div().text_sm().child(format!(
-                "当前任务  {} → {}（{} 路）",
-                snapshot.url, snapshot.output, snapshot.threads
-            )))
-            .child(
-                div()
-                    .h(px(18.))
-                    .w_full()
-                    .rounded_md()
-                    .bg(rgb(0x374151))
+                    .flex()
+                    .flex_col()
+                    .w(px(228.))
+                    .h_full()
+                    .p(px(20.))
+                    .gap_3()
+                    .bg(rgb(0x111a2e))
+                    .border_r_1()
+                    .border_color(rgb(0x1f2d46))
                     .child(
                         div()
-                            .h_full()
-                            .w(px((percent as f32 * 5.0).min(500.)))
-                            .rounded_md()
-                            .bg(rgb(0x22c55e)),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(42.))
+                                    .h(px(42.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_lg()
+                                    .bg(rgb(0x4f7cff))
+                                    .text_xl()
+                                    .child("飞"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_lg().child("飞舞"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x7183a3))
+                                            .child("QUARK DOWNLOADER"),
+                                    ),
+                            ),
+                    )
+                    .child(div().h(px(28.)))
+                    .child(div().text_xs().text_color(rgb(0x7183a3)).child("工作区"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .w_full()
+                            .h(px(42.))
+                            .px(px(12.))
+                            .rounded_lg()
+                            .bg(if active_tab == "下载任务" {
+                                rgb(0x1f3b73)
+                            } else {
+                                rgb(0x111a2e)
+                            })
+                            .text_color(if active_tab == "下载任务" {
+                                rgb(0xdbeafe)
+                            } else {
+                                rgb(0x93a4bf)
+                            })
+                            .child(div().text_lg().child("↓"))
+                            .child(div().text_sm().child("下载任务")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .w_full()
+                            .h(px(42.))
+                            .px(px(12.))
+                            .rounded_lg()
+                            .text_color(rgb(0x93a4bf))
+                            .child(div().text_lg().child("◷"))
+                            .child(div().text_sm().child("下载记录")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .w_full()
+                            .h(px(42.))
+                            .px(px(12.))
+                            .rounded_lg()
+                            .text_color(rgb(0x93a4bf))
+                            .child(div().text_lg().child("⚙"))
+                            .child(div().text_sm().child("设置")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p(px(14.))
+                            .rounded_lg()
+                            .bg(rgb(0x17243b))
+                            .border_1()
+                            .border_color(rgb(0x263957))
+                            .child(div().text_xs().text_color(rgb(0x7183a3)).child("账号状态"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(login_color))
+                                    .child(div().text_sm().child(login_text)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x7183a3))
+                                    .child("Cookie 自动从本机配置读取"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x52627d))
+                            .child("v0.2.0 · Rust + GPUI"),
                     ),
             )
-            .child(div().text_lg().child(format!(
-                "{}  {:.1}%  ({}/{})",
-                snapshot.state, percent, snapshot.written, snapshot.total
-            )))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(0x9ca3af))
-                    .child("Range 分片、原子 .qmeta 断点账本和短体指数退避均在后台执行。"),
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .p(px(28.))
+                    .gap_4()
+                    .overflow_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_2xl().child("下载任务"))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(0x7183a3))
+                                            .child("把夸克直链交给飞舞，剩下的交给高性能分片引擎"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .rounded_lg()
+                                    .bg(rgb(0x17243b))
+                                    .border_1()
+                                    .border_color(rgb(0x263957))
+                                    .text_sm()
+                                    .text_color(login_color)
+                                    .child(div().child("●"))
+                                    .child(login_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .p(px(22.))
+                            .rounded_xl()
+                            .bg(rgb(0x131f35))
+                            .border_1()
+                            .border_color(rgb(0x223451))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(div().text_xl().child("新建下载"))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(0x7183a3))
+                                                    .child("支持夸克分享直链和文件直链"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x7183a3))
+                                            .child("STEP 1 / 1"),
+                                    ),
+                            )
+                            .child(field_label("夸克直链", "必填"))
+                            .child(input_box(
+                                "url-input",
+                                &self.url,
+                                "粘贴分享直链或文件直链",
+                                url_focus,
+                                cx.listener(Self::on_url_key),
+                                cx.listener(Self::paste_url),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .flex_1()
+                                            .child(field_label("保存到", "本地路径"))
+                                            .child(input_box(
+                                                "output-input",
+                                                &self.output,
+                                                "download.bin",
+                                                output_focus,
+                                                cx.listener(Self::on_output_key),
+                                                cx.listener(Self::paste_output),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .w(px(150.))
+                                            .child(field_label("并发数", "1 - 2048"))
+                                            .child(input_box(
+                                                "threads-input",
+                                                &self.threads,
+                                                "32",
+                                                threads_focus,
+                                                cx.listener(Self::on_threads_key),
+                                                cx.listener(Self::paste_threads),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .id("start-download")
+                                            .h(px(42.))
+                                            .px(px(22.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_lg()
+                                            .bg(rgb(0x4f7cff))
+                                            .hover(|style| style.bg(rgb(0x6b8dff)).cursor_pointer())
+                                            .on_click(cx.listener(Self::start_download))
+                                            .child("开始下载"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("login-hint")
+                                            .h(px(42.))
+                                            .px(px(18.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_lg()
+                                            .border_1()
+                                            .border_color(rgb(0x2b4165))
+                                            .text_color(rgb(0xaec4e8))
+                                            .hover(|style| style.bg(rgb(0x1a2a46)).cursor_pointer())
+                                            .on_click(cx.listener(Self::show_login_hint))
+                                            .child("扫码登录说明"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x7183a3))
+                                            .child("登录后可下载需要 Cookie 的分享链接"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .p(px(22.))
+                            .rounded_xl()
+                            .bg(rgb(0x131f35))
+                            .border_1()
+                            .border_color(rgb(0x223451))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(div().text_xl().child("当前任务"))
+                                    .child(
+                                        div()
+                                            .px(px(10.))
+                                            .py(px(5.))
+                                            .rounded_full()
+                                            .bg(rgb(0x17243b))
+                                            .text_color(state_color)
+                                            .text_xs()
+                                            .child(if snapshot.state.is_empty() {
+                                                "等待开始"
+                                            } else {
+                                                snapshot.state.as_str()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(0x7183a3))
+                                                    .child("输出文件"),
+                                            )
+                                            .child(div().text_lg().child(
+                                                if snapshot.output.is_empty() {
+                                                    "暂无任务"
+                                                } else {
+                                                    snapshot.output.as_str()
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(rgb(0x7183a3))
+                                                    .child("并发分片"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_lg()
+                                                    .child(format!("{} 路", snapshot.threads)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .text_sm()
+                                            .text_color(rgb(0x93a4bf))
+                                            .child(format!("{percent:.1}%"))
+                                            .child(format!(
+                                                "{}/{}",
+                                                snapshot.written, snapshot.total
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(10.))
+                                            .w_full()
+                                            .rounded_full()
+                                            .bg(rgb(0x1e2a40))
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(px(progress_width))
+                                                    .rounded_full()
+                                                    .bg(rgb(0x34d399)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_3()
+                                    .child(metric_card("已写入", format_bytes(snapshot.written)))
+                                    .child(metric_card("文件大小", format_bytes(snapshot.total)))
+                                    .child(metric_card("状态", snapshot.state.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .p(px(20.))
+                            .rounded_xl()
+                            .bg(rgb(0x101a2c))
+                            .border_1()
+                            .border_color(rgb(0x1c2b45))
+                            .child(div().text_sm().child("飞舞的下载能力"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_3()
+                                    .child(feature_item(
+                                        "Range 分片",
+                                        "多路并发拉取，提升大文件吞吐",
+                                    ))
+                                    .child(feature_item(
+                                        "断点续传",
+                                        "原子 .qmeta 账本，异常后继续任务",
+                                    ))
+                                    .child(feature_item(
+                                        "稳定重试",
+                                        "短体指数退避，应对临时网络波动",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(rgb(0x52627d))
+                            .child("桌面端负责可视化任务，命令行支持无桌面 Linux")
+                            .child("feiwu login · feiwu download"),
+                    ),
             )
+    }
+}
+
+fn field_label(title: &str, hint: &str) -> impl IntoElement {
+    div()
+        .flex()
+        .justify_between()
+        .items_center()
+        .text_sm()
+        .child(title.to_owned())
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x7183a3))
+                .child(hint.to_owned()),
+        )
+}
+
+fn metric_card(title: &str, value: String) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .flex_1()
+        .p(px(12.))
+        .rounded_lg()
+        .bg(rgb(0x17243b))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x7183a3))
+                .child(title.to_owned()),
+        )
+        .child(div().text_sm().child(value))
+}
+
+fn feature_item(title: &str, body: &str) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .flex_1()
+        .p(px(12.))
+        .rounded_lg()
+        .bg(rgb(0x17243b))
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(0xb7c8e6))
+                .child(title.to_owned()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x7183a3))
+                .child(body.to_owned()),
+        )
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", bytes, UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 
@@ -354,10 +831,16 @@ fn spawn_download(snapshot: Arc<Mutex<Snapshot>>, url: String, output: PathBuf, 
 pub fn run(url: Option<String>, output: Option<PathBuf>, threads: usize) {
     let output_path = output.unwrap_or_else(|| PathBuf::from("download.bin"));
     let initial_url = url.unwrap_or_default();
+    let logged_in = load_cookie(&default_cookie_path())
+        .ok()
+        .flatten()
+        .or_else(|| std::env::var("FEIWU_COOKIE").ok())
+        .is_some();
     let initial = Snapshot {
         url: initial_url.clone(),
         output: output_path.display().to_string(),
         threads,
+        logged_in,
         state: if initial_url.is_empty() {
             "idle".into()
         } else {
