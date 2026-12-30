@@ -3,7 +3,7 @@
 //! GPUI 界面只负责任务编排和展示。下载核心、扫码协议和命令行入口都继续
 //! 复用同一套 Rust 模块，桌面端不会另写一套下载逻辑。
 
-use anyhow::Result as AnyResult;
+use anyhow::{Context, Result as AnyResult};
 use feiwu::{
     DownloadConfig, DownloadEvent, Downloader,
     qrlogin::{
@@ -16,6 +16,7 @@ use gpui::{
     KeyDownEvent, MouseButton, PathPromptOptions, SharedString, Window, WindowBounds,
     WindowOptions, actions, div, img, prelude::*, px, rgb, rgba, size,
 };
+use qrcode::{Color as QrColor, QrCode};
 use std::{
     borrow::Cow,
     fs,
@@ -147,7 +148,8 @@ struct Snapshot {
 
 #[derive(Debug, Clone, Default)]
 struct LoginSnapshot {
-    qr: String,
+    qr_modules: Vec<bool>,
+    qr_size: usize,
     scan_url: String,
     state: String,
     visible: bool,
@@ -347,7 +349,8 @@ impl DownloaderView {
         login.visible = true;
         login.busy = true;
         login.success = false;
-        login.qr.clear();
+        login.qr_modules.clear();
+        login.qr_size = 0;
         login.scan_url.clear();
         login.state = "正在获取二维码…".into();
         let state = Arc::clone(&self.login);
@@ -1141,10 +1144,17 @@ fn render_login_modal(
     palette: &Palette,
     cx: &mut Context<DownloaderView>,
 ) -> gpui::Div {
-    let qr_content = if login.qr.is_empty() {
-        "正在准备二维码…".to_owned()
+    let qr_visual = if login.qr_size > 0 && !login.qr_modules.is_empty() {
+        render_qr_code(&login.qr_modules, login.qr_size)
     } else {
-        login.qr.clone()
+        div()
+            .size(px(300.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_sm()
+            .text_color(palette.muted)
+            .child("正在准备二维码…")
     };
     let state_color = if login.success {
         rgb(0x4bbf8b)
@@ -1192,19 +1202,15 @@ fn render_login_modal(
                 )
                 .child(
                     div()
-                        .h(px(250.))
+                        .h(px(360.))
                         .w_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .overflow_hidden()
-                        .p(px(12.))
-                        .rounded_lg()
+                        .p(px(14.))
+                        .rounded_xl()
                         .bg(palette.background)
-                        .font_family("Menlo")
-                        .text_size(px(6.))
-                        .line_height(px(6.))
-                        .child(qr_content),
+                        .child(qr_visual),
                 )
                 .child(
                     div()
@@ -1223,6 +1229,39 @@ fn render_login_modal(
                         .child("二维码有效期约 5 分钟"),
                 ),
         )
+}
+
+fn render_qr_code(modules: &[bool], width: usize) -> gpui::Div {
+    const QUIET_ZONE: usize = 4;
+    const MODULE_SIZE: f32 = 5.0;
+    let dark_color = rgb(0x161616);
+    let light_color = rgb(0xffffff);
+
+    let side = width + QUIET_ZONE * 2;
+    let canvas_size = side as f32 * MODULE_SIZE;
+    let mut rows = Vec::with_capacity(side);
+    for y in 0..side {
+        let mut row = div().flex().h(px(MODULE_SIZE));
+        for x in 0..side {
+            let dark = x >= QUIET_ZONE
+                && x < QUIET_ZONE + width
+                && y >= QUIET_ZONE
+                && y < QUIET_ZONE + width
+                && modules[(y - QUIET_ZONE) * width + (x - QUIET_ZONE)];
+            row = row.child(div().w(px(MODULE_SIZE)).h(px(MODULE_SIZE)).bg(if dark {
+                dark_color
+            } else {
+                light_color
+            }));
+        }
+        rows.push(row);
+    }
+    div()
+        .size(px(canvas_size))
+        .flex()
+        .flex_col()
+        .bg(light_color)
+        .children(rows)
 }
 
 fn field_label(title: &str, palette: &Palette) -> impl IntoElement {
@@ -1411,8 +1450,8 @@ fn spawn_qr_login(state: Arc<Mutex<LoginSnapshot>>) {
                     return;
                 }
             };
-            let qr = match login.render_terminal() {
-                Ok(qr) => qr,
+            let (qr_modules, qr_size) = match build_qr_modules(login.scan_url()) {
+                Ok(matrix) => matrix,
                 Err(error) => {
                     let mut state = state.lock().unwrap();
                     state.busy = false;
@@ -1422,7 +1461,8 @@ fn spawn_qr_login(state: Arc<Mutex<LoginSnapshot>>) {
             };
             {
                 let mut state = state.lock().unwrap();
-                state.qr = qr;
+                state.qr_modules = qr_modules;
+                state.qr_size = qr_size;
                 state.scan_url = login.scan_url().to_owned();
                 state.state = "请使用夸克手机客户端扫码".into();
             }
@@ -1496,6 +1536,17 @@ fn spawn_qr_login(state: Arc<Mutex<LoginSnapshot>>) {
             }
         });
     });
+}
+
+fn build_qr_modules(scan_url: &str) -> AnyResult<(Vec<bool>, usize)> {
+    let code = QrCode::new(scan_url.as_bytes()).context("生成二维码矩阵失败")?;
+    let width = code.width();
+    let modules = code
+        .to_colors()
+        .into_iter()
+        .map(|color| color == QrColor::Dark)
+        .collect();
+    Ok((modules, width))
 }
 
 fn spawn_capacity_refresh(state: Arc<Mutex<LoginSnapshot>>) {
