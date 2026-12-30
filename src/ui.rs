@@ -8,7 +8,7 @@ use feiwu::{
     DownloadConfig, DownloadEvent, Downloader,
 };
 use gpui::{
-    actions, div, prelude::*, px, rgb, size, App, Application, Bounds, ClickEvent, Context,
+    actions, div, prelude::*, px, rgb, rgba, size, App, Application, Bounds, ClickEvent, Context,
     FocusHandle, KeyBinding, KeyDownEvent, MouseButton, Window, WindowBounds, WindowOptions,
 };
 use std::{
@@ -156,8 +156,7 @@ impl DownloaderView {
             .and_then(|name| name.to_str())
             .map(str::to_owned);
         let receiver = cx.prompt_for_new_path(&directory, suggested.as_deref());
-        let view = cx.entity();
-        cx.spawn(async move |cx| {
+        cx.spawn(async move |view, cx| {
             if let Ok(Ok(Some(path))) = receiver.await {
                 let _ = view.update(cx, |view, cx| {
                     view.output = path.display().to_string();
@@ -270,7 +269,7 @@ impl Render for DownloaderView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(0x020617).opacity(0.78))
+                .bg(rgba(0x020617c7))
                 .child(
                     div()
                         .w(px(570.))
