@@ -1385,6 +1385,7 @@ impl DownloaderView {
                         div()
                             .h(px(176.))
                             .w_full()
+                            .id("logs-scroll")
                             .p(px(14.))
                             .rounded_lg()
                             .bg(palette.surface)
@@ -2008,10 +2009,11 @@ fn spawn_download(
                             } else {
                                 state
                             };
+                            let state_label = snapshot.state.clone();
                             if snapshot.logs.last().map(String::as_str)
-                                != Some(snapshot.state.as_str())
+                                != Some(state_label.as_str())
                             {
-                                snapshot.logs.push(snapshot.state.clone());
+                                snapshot.logs.push(state_label);
                             }
                         }
                         DownloadEvent::Finished(result) => {
