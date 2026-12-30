@@ -3,9 +3,9 @@
 //! 该模块只负责登录会话和 Cookie 获取。下载器通过 `DownloadConfig.cookie`
 //! 消费登录结果，GUI 与命令行都可以复用同一套协议。
 
-use anyhow::{Context, Result, anyhow};
-use qrcode::{QrCode, render::unicode};
-use reqwest::{Client, StatusCode, header};
+use anyhow::{anyhow, Context, Result};
+use qrcode::{render::unicode, QrCode};
+use reqwest::{header, Client, StatusCode};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -39,6 +39,13 @@ pub enum QrState {
 pub struct QrPoll {
     pub state: QrState,
     pub ticket: Option<String>,
+}
+
+/// 夸克账号的轻量展示信息。
+#[derive(Debug, Clone, Default)]
+pub struct AccountInfo {
+    pub nickname: String,
+    pub avatar_url: String,
 }
 
 /// 扫码登录会话。
@@ -170,8 +177,11 @@ impl QrLogin {
         })
     }
 
-    /// 使用 service_ticket 换取完整 Cookie，并完成网盘侧 Cookie 补全。
-    pub async fn exchange_cookie(&mut self, ticket: &str) -> Result<String> {
+    /// 使用 service_ticket 换取完整 Cookie，并返回账号展示信息。
+    pub async fn exchange_cookie_with_info(
+        &mut self,
+        ticket: &str,
+    ) -> Result<(String, AccountInfo)> {
         let ticket = percent_encode(ticket);
         let account_url = format!("https://pan.quark.cn/account/info?st={ticket}&lw=scan");
         let account_body = self
@@ -181,6 +191,12 @@ impl QrLogin {
         if envelope.get("success").and_then(Value::as_bool) != Some(true) {
             return Err(anyhow!("换 Cookie 失败：账号响应未确认成功"));
         }
+        let account = AccountInfo {
+            nickname: value_string(&envelope, "nickname").unwrap_or_default(),
+            avatar_url: value_string(&envelope, "avatarUri")
+                .or_else(|| value_string(&envelope, "avatar_url"))
+                .unwrap_or_default(),
+        };
         let followups = [
             "https://pan.quark.cn/list".to_string(),
             "https://drive-pc.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=0&_page=1&_size=50&_fetch_total=1&_sort=file_type:asc,updated_at:desc".to_string(),
@@ -209,7 +225,14 @@ impl QrLogin {
             };
             return Err(anyhow!("换 Cookie 失败：响应未下发登录 Cookie{suffix}"));
         }
-        Ok(cookie)
+        Ok((cookie, account))
+    }
+
+    /// 使用 service_ticket 换取完整 Cookie，并完成网盘侧 Cookie 补全。
+    pub async fn exchange_cookie(&mut self, ticket: &str) -> Result<String> {
+        self.exchange_cookie_with_info(ticket)
+            .await
+            .map(|(cookie, _)| cookie)
     }
 
     async fn get(&mut self, url: &str, quiet_status: bool) -> Result<Vec<u8>> {
@@ -268,6 +291,31 @@ impl QrLogin {
             .collect::<Vec<_>>()
             .join("; ")
     }
+}
+
+/// 使用已保存的 Cookie 查询网盘容量，返回总容量和已用容量。
+pub async fn fetch_capacity(cookie: &str) -> Result<(u64, u64)> {
+    let client = Client::builder()
+        .user_agent(USER_AGENT)
+        .build()
+        .context("创建容量查询 HTTP 客户端失败")?;
+    let response = client
+        .get("https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&uc_param_str=&fetch_subscribe=true")
+        .header(header::COOKIE, cookie)
+        .send()
+        .await
+        .context("查询网盘容量失败")?;
+    if !response.status().is_success() {
+        return Err(anyhow!("查询网盘容量返回 HTTP {}", response.status()));
+    }
+    let body = response.bytes().await.context("读取网盘容量响应失败")?;
+    let envelope: Value = serde_json::from_slice(&body).context("解析网盘容量响应失败")?;
+    let data = envelope.get("data").unwrap_or(&envelope);
+    let total = value_u64(data, "total_capacity").unwrap_or(0)
+        + value_u64(data, "secret_total_capacity").unwrap_or(0);
+    let used = value_u64(data, "use_capacity").unwrap_or(0)
+        + value_u64(data, "secret_use_capacity").unwrap_or(0);
+    Ok((total, used))
 }
 
 /// 将 Cookie 写入指定文件，供 GUI 或下载命令复用。
@@ -332,6 +380,28 @@ fn member_string(data: Option<&Value>, key: &str) -> Option<String> {
         .as_str()
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn value_string(value: &Value, key: &str) -> Option<String> {
+    value
+        .get("data")
+        .and_then(|data| {
+            data.get(key)
+                .or_else(|| data.get("members").and_then(|members| members.get(key)))
+        })
+        .or_else(|| value.get(key))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn value_u64(value: &Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_i64().and_then(|value| u64::try_from(value).ok()))
+            .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+    })
 }
 
 fn data_non_empty(data: Option<&Value>) -> bool {
