@@ -20,8 +20,12 @@ use qrcode::{Color as QrColor, QrCode};
 use std::{
     borrow::Cow,
     fs,
-    path::PathBuf,
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -47,9 +51,16 @@ impl AssetSource for FeiwuAssets {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Home,
     Tasks,
     History,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HomeTab {
+    Share,
+    Drive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +155,7 @@ struct Snapshot {
     total: u64,
     state: String,
     logged_in: bool,
+    logs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -165,6 +177,20 @@ struct LoginSnapshot {
 struct HistoryItem {
     path: String,
     status: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DriveItem {
+    name: String,
+    size: u64,
+    dir: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DriveSnapshot {
+    busy: bool,
+    state: String,
+    items: Vec<DriveItem>,
 }
 
 struct Palette {
@@ -222,10 +248,13 @@ struct DownloaderView {
     snapshot: Arc<Mutex<Snapshot>>,
     login: Arc<Mutex<LoginSnapshot>>,
     history: Arc<Mutex<Vec<HistoryItem>>>,
+    drive: Arc<Mutex<DriveSnapshot>>,
     settings: SettingsState,
     page: Page,
     user_menu_open: bool,
     thread_menu_open: bool,
+    home_tab: HomeTab,
+    pause_flag: Arc<AtomicBool>,
     url: String,
     output_dir: String,
     url_focus: FocusHandle,
@@ -237,6 +266,8 @@ impl DownloaderView {
         snapshot: Arc<Mutex<Snapshot>>,
         login: Arc<Mutex<LoginSnapshot>>,
         history: Arc<Mutex<Vec<HistoryItem>>>,
+        drive: Arc<Mutex<DriveSnapshot>>,
+        pause_flag: Arc<AtomicBool>,
         settings: SettingsState,
         initial_url: String,
         cx: &mut Context<Self>,
@@ -245,11 +276,14 @@ impl DownloaderView {
             snapshot,
             login,
             history,
+            drive,
             output_dir: settings.output_dir.display().to_string(),
             settings,
-            page: Page::Tasks,
+            page: Page::Home,
             user_menu_open: false,
             thread_menu_open: false,
+            home_tab: HomeTab::Share,
+            pause_flag,
             url: initial_url,
             url_focus: cx.focus_handle(),
             output_focus: cx.focus_handle(),
@@ -295,6 +329,12 @@ impl DownloaderView {
         cx.notify();
     }
 
+    fn show_home(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.page = Page::Home;
+        self.user_menu_open = false;
+        cx.notify();
+    }
+
     fn show_history(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::History;
         self.user_menu_open = false;
@@ -303,6 +343,33 @@ impl DownloaderView {
 
     fn toggle_user_menu(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.user_menu_open = !self.user_menu_open;
+        cx.notify();
+    }
+
+    fn select_share_tab(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.home_tab = HomeTab::Share;
+        cx.notify();
+    }
+
+    fn select_drive_tab(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.home_tab = HomeTab::Drive;
+        if !self.drive.lock().unwrap().busy {
+            let cookie = load_cookie(&default_cookie_path()).ok().flatten();
+            if let Some(cookie) = cookie {
+                spawn_drive_refresh(Arc::clone(&self.drive), cookie);
+            }
+        }
+        cx.notify();
+    }
+
+    fn refresh_drive(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let cookie = load_cookie(&default_cookie_path()).ok().flatten();
+        if let Some(cookie) = cookie {
+            spawn_drive_refresh(Arc::clone(&self.drive), cookie);
+        } else {
+            let mut drive = self.drive.lock().unwrap();
+            drive.state = "请先登录夸克".into();
+        }
         cx.notify();
     }
 
@@ -321,6 +388,9 @@ impl DownloaderView {
         login.avatar_url.clear();
         login.used = None;
         login.total_capacity = None;
+        let mut drive = self.drive.lock().unwrap();
+        drive.items.clear();
+        drive.state.clear();
         self.user_menu_open = false;
         cx.notify();
     }
@@ -360,8 +430,9 @@ impl DownloaderView {
         login.scan_url.clear();
         login.state = "正在获取二维码…".into();
         let state = Arc::clone(&self.login);
+        let drive = Arc::clone(&self.drive);
         drop(login);
-        spawn_qr_login(state);
+        spawn_qr_login(state, drive);
         cx.notify();
     }
 
@@ -387,7 +458,7 @@ impl DownloaderView {
         let threads = self.settings.threads;
         {
             let mut snapshot = self.snapshot.lock().unwrap();
-            if matches!(snapshot.state.as_str(), "准备下载" | "下载中") {
+            if matches!(snapshot.state.as_str(), "准备下载" | "下载中" | "已暂停") {
                 return;
             }
             snapshot.url = url.clone();
@@ -397,15 +468,65 @@ impl DownloaderView {
             snapshot.written = 0;
             snapshot.total = 0;
             snapshot.state = "准备下载".into();
+            snapshot
+                .logs
+                .push(format!("准备下载：{}", filename_from_url(&url)));
         }
+        self.pause_flag.store(false, Ordering::Relaxed);
         spawn_download(
             Arc::clone(&self.snapshot),
             Arc::clone(&self.history),
+            Arc::clone(&self.pause_flag),
             url,
             output_file,
             threads,
         );
         self.page = Page::Tasks;
+        cx.notify();
+    }
+
+    fn pause_download(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.lock().unwrap().state == "下载中" {
+            self.pause_flag.store(true, Ordering::Relaxed);
+            let mut snapshot = self.snapshot.lock().unwrap();
+            snapshot.state = "已暂停".into();
+            snapshot.logs.push("下载已暂停".into());
+        }
+        cx.notify();
+    }
+
+    fn resume_download(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.lock().unwrap().state == "已暂停" {
+            self.pause_flag.store(false, Ordering::Relaxed);
+            let mut snapshot = self.snapshot.lock().unwrap();
+            snapshot.state = "下载中".into();
+            snapshot.logs.push("下载已继续".into());
+        }
+        cx.notify();
+    }
+
+    fn clear_completed(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let mut history = self.history.lock().unwrap();
+        history.retain(|item| item.status != "已完成");
+        save_history(&history);
+        let mut snapshot = self.snapshot.lock().unwrap();
+        if snapshot.state == "已完成" {
+            snapshot.output_file.clear();
+            snapshot.url.clear();
+            snapshot.written = 0;
+            snapshot.total = 0;
+            snapshot.state.clear();
+        }
+        snapshot.logs.push("已清空完成记录".into());
+        cx.notify();
+    }
+
+    fn open_download_dir(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        open_path(&self.settings.output_dir);
+        self.snapshot.lock().unwrap().logs.push(format!(
+            "打开下载目录：{}",
+            self.settings.output_dir.display()
+        ));
         cx.notify();
     }
 
@@ -473,6 +594,7 @@ impl Render for DownloaderView {
         let snapshot = self.snapshot.lock().unwrap().clone();
         let login = self.login.lock().unwrap().clone();
         let history = self.history.lock().unwrap().clone();
+        let drive = self.drive.lock().unwrap().clone();
         let dark = match self.settings.theme {
             ThemeChoice::Dark => true,
             ThemeChoice::Light => false,
@@ -509,6 +631,15 @@ impl Render for DownloaderView {
             div()
         };
         let page_content = match self.page {
+            Page::Home => self.render_home(
+                &snapshot,
+                &login,
+                &drive,
+                &account_name,
+                &storage,
+                &palette,
+                cx,
+            ),
             Page::Tasks => self.render_tasks(&snapshot, &palette, cx),
             Page::History => self.render_history(&history, &palette),
             Page::Settings => self.render_settings(&palette, cx),
@@ -569,6 +700,49 @@ impl Render for DownloaderView {
                     .child(div().h(px(1.)).w_full().bg(palette.border))
                     .child(
                         div()
+                            .id("nav-home")
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .h(px(44.))
+                            .px(px(10.))
+                            .rounded_lg()
+                            .bg(if active_page == Page::Home {
+                                palette.accent_soft
+                            } else {
+                                palette.sidebar
+                            })
+                            .text_color(if active_page == Page::Home {
+                                palette.text
+                            } else {
+                                palette.muted
+                            })
+                            .hover(|style| style.bg(palette.accent_soft).cursor_pointer())
+                            .on_click(cx.listener(Self::show_home))
+                            .child(
+                                div()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .bg(if active_page == Page::Home {
+                                        palette.accent
+                                    } else {
+                                        palette.surface_alt
+                                    })
+                                    .text_color(if active_page == Page::Home {
+                                        palette.accent_text
+                                    } else {
+                                        palette.muted
+                                    })
+                                    .child("⌂"),
+                            )
+                            .child("下载"),
+                    )
+                    .child(
+                        div()
                             .id("nav-tasks")
                             .flex()
                             .items_center()
@@ -608,7 +782,7 @@ impl Render for DownloaderView {
                                     })
                                     .child("↓"),
                             )
-                            .child("下载任务"),
+                            .child("任务"),
                     )
                     .child(
                         div()
@@ -705,30 +879,97 @@ impl Render for DownloaderView {
 }
 
 impl DownloaderView {
-    fn render_tasks(
+    fn render_home(
         &mut self,
         snapshot: &Snapshot,
+        login: &LoginSnapshot,
+        drive: &DriveSnapshot,
+        account_name: &str,
+        storage: &str,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let state_color = if snapshot.state.starts_with("错误") {
-            palette.danger
-        } else if snapshot.state == "已完成" {
-            palette.success
+        let share_active = self.home_tab == HomeTab::Share;
+        let logged_in = snapshot.logged_in || login.success;
+        let drive_body = if !logged_in {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .h(px(220.))
+                .text_color(palette.muted)
+                .child(div().text_2xl().child("⌂"))
+                .child("登录后查看夸克网盘文件")
+                .child(
+                    button("drive-login", "扫码登录", palette)
+                        .bg(palette.accent)
+                        .text_color(palette.accent_text)
+                        .on_click(cx.listener(Self::start_login)),
+                )
+        } else if drive.busy {
+            div()
+                .h(px(220.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(palette.muted)
+                .child("正在读取网盘文件…")
+        } else if drive.items.is_empty() {
+            div()
+                .h(px(220.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(palette.muted)
+                .child(if drive.state.is_empty() {
+                    "暂无文件".to_owned()
+                } else {
+                    drive.state.clone()
+                })
         } else {
-            palette.muted
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(drive.items.iter().map(|item| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded_md()
+                        .hover(|style| style.bg(palette.surface_alt))
+                        .child(
+                            div()
+                                .w(px(28.))
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .bg(palette.accent_soft)
+                                .text_color(palette.accent)
+                                .child(if item.dir { "□" } else { "▣" }),
+                        )
+                        .child(div().flex_1().text_sm().child(item.name.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .child(if item.dir {
+                                    "文件夹".to_owned()
+                                } else {
+                                    format_bytes(item.size)
+                                }),
+                        )
+                }))
         };
-        let percent = if snapshot.total == 0 {
-            0.0
-        } else {
-            snapshot.written as f64 * 100.0 / snapshot.total as f64
-        };
-        let progress_width = (percent as f32 * 4.0).min(400.0);
-        let output_file = if snapshot.output_file.is_empty() {
-            "尚未开始".to_owned()
-        } else {
-            snapshot.output_file.clone()
-        };
+
         div()
             .flex()
             .flex_col()
@@ -743,16 +984,67 @@ impl DownloaderView {
                         div()
                             .text_2xl()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("下载任务"),
+                            .child("下载"),
                     )
                     .child(
                         div()
                             .text_sm()
                             .text_color(palette.muted)
-                            .child("粘贴夸克链接，选择保存文件夹，剩下的交给飞舞。"),
+                            .child("解析分享链接，或打开你的夸克网盘。"),
                     ),
             )
             .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .p(px(4.))
+                    .w(px(232.))
+                    .rounded_lg()
+                    .bg(palette.surface_alt)
+                    .child(
+                        div()
+                            .id("home-share-tab")
+                            .flex_1()
+                            .px(px(14.))
+                            .py(px(9.))
+                            .rounded_md()
+                            .bg(if share_active {
+                                palette.surface
+                            } else {
+                                palette.surface_alt
+                            })
+                            .text_color(if share_active {
+                                palette.text
+                            } else {
+                                palette.muted
+                            })
+                            .hover(|style| style.bg(palette.surface).cursor_pointer())
+                            .on_click(cx.listener(Self::select_share_tab))
+                            .child("分享链接"),
+                    )
+                    .child(
+                        div()
+                            .id("home-drive-tab")
+                            .flex_1()
+                            .px(px(14.))
+                            .py(px(9.))
+                            .rounded_md()
+                            .bg(if !share_active {
+                                palette.surface
+                            } else {
+                                palette.surface_alt
+                            })
+                            .text_color(if !share_active {
+                                palette.text
+                            } else {
+                                palette.muted
+                            })
+                            .hover(|style| style.bg(palette.surface).cursor_pointer())
+                            .on_click(cx.listener(Self::select_drive_tab))
+                            .child("我的网盘"),
+                    ),
+            )
+            .child(if share_active {
                 div()
                     .flex()
                     .flex_col()
@@ -763,42 +1055,52 @@ impl DownloaderView {
                     .border_1()
                     .border_color(palette.border)
                     .shadow_sm()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("新建下载"),
-                    )
-                    .child(field_label("夸克链接", palette))
+                    .child(field_label("分享链接", palette))
                     .child(input_box(
-                        "url-input",
+                        "home-url-input",
                         &self.url,
-                        "粘贴分享链接或文件直链",
+                        "粘贴夸克分享链接或文件直链",
                         self.url_focus.clone(),
                         cx.listener(Self::on_url_key),
                         cx.listener(Self::paste_url),
                         palette,
                     ))
-                    .child(field_label("下载文件夹", palette))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
-                            .child(div().flex_1().child(input_box(
-                                "output-dir-input",
-                                &self.output_dir,
-                                "选择保存文件夹",
-                                self.output_focus.clone(),
-                                cx.listener(Self::on_output_key),
-                                cx.listener(Self::paste_output),
-                                palette,
+                            .justify_between()
+                            .child(div().text_xs().text_color(palette.muted).child(format!(
+                                "保存到设置中的下载文件夹 · {} 路并发",
+                                self.settings.threads
                             )))
                             .child(
-                                button("choose-output-dir", "选择文件夹", palette)
-                                    .on_click(cx.listener(Self::choose_output_dir)),
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        button("home-login", "扫码登录", palette)
+                                            .on_click(cx.listener(Self::start_login)),
+                                    )
+                                    .child(
+                                        button("home-download", "开始下载", palette)
+                                            .bg(palette.accent)
+                                            .text_color(palette.accent_text)
+                                            .on_click(cx.listener(Self::start_download)),
+                                    ),
                             ),
                     )
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p(px(24.))
+                    .rounded_lg()
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow_sm()
                     .child(
                         div()
                             .flex()
@@ -806,26 +1108,156 @@ impl DownloaderView {
                             .justify_between()
                             .child(
                                 div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("我的网盘"),
+                            )
+                            .child(
+                                button("drive-refresh", "刷新", palette)
+                                    .on_click(cx.listener(Self::refresh_drive)),
+                            ),
+                    )
+                    .child(drive_body)
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p(px(18.))
+                    .rounded_lg()
+                    .bg(palette.surface_alt)
+                    .border_1()
+                    .border_color(palette.border)
+                    .child(
+                        div()
+                            .w(px(42.))
+                            .h(px(42.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .child(
+                                img(if login.avatar_url.is_empty() {
+                                    "icon.png".to_owned()
+                                } else {
+                                    login.avatar_url.clone()
+                                })
+                                .size(px(42.)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .child(
+                                div()
                                     .text_sm()
-                                    .text_color(palette.muted)
-                                    .child(format!("{} 路并发", self.settings.threads)),
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(account_name.to_owned()),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        button("start-login", "扫码登录", palette)
-                                            .on_click(cx.listener(Self::start_login)),
-                                    )
-                                    .child(
-                                        button("start-download", "开始下载", palette)
-                                            .bg(palette.accent)
-                                            .text_color(palette.accent_text)
-                                            .on_click(cx.listener(Self::start_download)),
-                                    ),
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .child(storage.to_owned()),
                             ),
+                    )
+                    .child(if logged_in {
+                        button("home-drive-open", "查看网盘", palette)
+                            .on_click(cx.listener(Self::select_drive_tab))
+                    } else {
+                        button("home-account-login", "登录", palette)
+                            .bg(palette.accent)
+                            .text_color(palette.accent_text)
+                            .on_click(cx.listener(Self::start_login))
+                    }),
+            )
+    }
+
+    fn render_tasks(
+        &mut self,
+        snapshot: &Snapshot,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let state_color = if snapshot.state.starts_with("错误") {
+            palette.danger
+        } else if snapshot.state == "已完成" {
+            palette.success
+        } else if snapshot.state == "已暂停" {
+            palette.accent
+        } else {
+            palette.muted
+        };
+        let percent = if snapshot.total == 0 {
+            0.0
+        } else {
+            snapshot.written as f64 * 100.0 / snapshot.total as f64
+        };
+        let progress_width = (percent as f32 * 4.0).min(400.0);
+        let active = matches!(snapshot.state.as_str(), "下载中" | "已暂停" | "准备下载");
+        let output_file = if snapshot.output_file.is_empty() {
+            "尚未开始".to_owned()
+        } else {
+            snapshot.output_file.clone()
+        };
+        let logs = if snapshot.logs.is_empty() {
+            vec!["等待任务日志".to_owned()]
+        } else {
+            snapshot.logs.clone()
+        };
+        let pause_button = if snapshot.state == "已暂停" {
+            button("resume-download", "继续全部", palette)
+                .on_click(cx.listener(Self::resume_download))
+        } else {
+            button("pause-download", "暂停全部", palette)
+                .on_click(cx.listener(Self::pause_download))
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .p(px(44.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("任务"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.muted)
+                            .child("暂停、恢复和查看下载过程。"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(if active {
+                        pause_button
+                    } else {
+                        button("pause-download-disabled", "暂停全部", palette)
+                    })
+                    .child(
+                        button("clear-completed", "清空已完成", palette)
+                            .on_click(cx.listener(Self::clear_completed)),
+                    )
+                    .child(
+                        button("task-history", "下载历史", palette)
+                            .on_click(cx.listener(Self::show_history)),
+                    )
+                    .child(
+                        button("open-download-dir", "打开下载目录", palette)
+                            .on_click(cx.listener(Self::open_download_dir)),
                     ),
             )
             .child(
@@ -848,7 +1280,11 @@ impl DownloaderView {
                                 div()
                                     .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("当前任务"),
+                                    .child(if snapshot.output_file.is_empty() {
+                                        "暂无下载任务"
+                                    } else {
+                                        "当前任务"
+                                    }),
                             )
                             .child(
                                 div()
@@ -870,7 +1306,7 @@ impl DownloaderView {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(div().text_sm().text_color(palette.muted).child("保存位置"))
+                            .child(div().text_xs().text_color(palette.muted).child("保存位置"))
                             .child(div().text_sm().child(output_file)),
                     )
                     .child(
@@ -885,7 +1321,11 @@ impl DownloaderView {
                                     .text_sm()
                                     .text_color(palette.muted)
                                     .child(format!("{percent:.1}%"))
-                                    .child(format!("{}/{}", snapshot.written, snapshot.total)),
+                                    .child(format!(
+                                        "{}/{}",
+                                        format_bytes(snapshot.written),
+                                        format_bytes(snapshot.total)
+                                    )),
                             )
                             .child(
                                 div()
@@ -921,6 +1361,40 @@ impl DownloaderView {
                                 format!("{} 路", snapshot.threads),
                                 palette,
                             )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child("运行日志"),
+                            )
+                            .child(div().text_xs().text_color(palette.muted).child("实时更新")),
+                    )
+                    .child(
+                        div()
+                            .h(px(176.))
+                            .w_full()
+                            .p(px(14.))
+                            .rounded_lg()
+                            .bg(palette.surface)
+                            .border_1()
+                            .border_color(palette.border)
+                            .overflow_scroll()
+                            .font_family("SF Mono")
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .children(logs.into_iter().map(|line| div().py(px(2.)).child(line))),
                     ),
             )
     }
@@ -1492,6 +1966,7 @@ fn edit_text(value: &mut String, event: &KeyDownEvent) {
 fn spawn_download(
     snapshot: Arc<Mutex<Snapshot>>,
     history: Arc<Mutex<Vec<HistoryItem>>>,
+    pause_flag: Arc<AtomicBool>,
     url: String,
     output: PathBuf,
     threads: usize,
@@ -1502,7 +1977,9 @@ fn spawn_download(
             let downloader = match Downloader::new() {
                 Ok(value) => value,
                 Err(error) => {
-                    snapshot.lock().unwrap().state = format!("错误：{error}");
+                    let mut snapshot = snapshot.lock().unwrap();
+                    snapshot.state = format!("错误：{error}");
+                    snapshot.logs.push(format!("下载失败：{error}"));
                     return;
                 }
             };
@@ -1526,13 +2003,23 @@ fn spawn_download(
                             snapshot.total = total;
                             snapshot.state = if state == "running" {
                                 "下载中".into()
+                            } else if state == "paused" {
+                                "已暂停".into()
                             } else {
                                 state
                             };
+                            if snapshot.logs.last().map(String::as_str)
+                                != Some(snapshot.state.as_str())
+                            {
+                                snapshot.logs.push(snapshot.state.clone());
+                            }
                         }
                         DownloadEvent::Finished(result) => {
                             snapshot.output_file = result.output.display().to_string();
                             snapshot.state = "已完成".into();
+                            snapshot
+                                .logs
+                                .push(format!("下载完成：{}", result.output.display()));
                             let mut history = history_for_events.lock().unwrap();
                             history.insert(
                                 0,
@@ -1553,19 +2040,22 @@ fn spawn_download(
                         output,
                         threads,
                         cookie,
+                        pause: Some(pause_flag),
                     },
                     sender,
                 )
                 .await;
             if let Err(error) = result {
-                snapshot.lock().unwrap().state = format!("错误：{error}");
+                let mut snapshot = snapshot.lock().unwrap();
+                snapshot.state = format!("错误：{error}");
+                snapshot.logs.push(format!("下载失败：{error}"));
             }
             task.await.ok();
         });
     });
 }
 
-fn spawn_qr_login(state: Arc<Mutex<LoginSnapshot>>) {
+fn spawn_qr_login(state: Arc<Mutex<LoginSnapshot>>, drive: Arc<Mutex<DriveSnapshot>>) {
     thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().expect("创建 Tokio runtime 失败");
         runtime.block_on(async move {
@@ -1632,6 +2122,7 @@ fn spawn_qr_login(state: Arc<Mutex<LoginSnapshot>>) {
                                 state.busy = false;
                                 state.success = true;
                                 state.state = "登录成功".into();
+                                spawn_drive_refresh(Arc::clone(&drive), cookie);
                                 break;
                             }
                             Err(error) => {
@@ -1696,6 +2187,86 @@ fn spawn_capacity_refresh(state: Arc<Mutex<LoginSnapshot>>) {
             }
         });
     });
+}
+
+fn spawn_drive_refresh(state: Arc<Mutex<DriveSnapshot>>, cookie: String) {
+    {
+        let mut drive = state.lock().unwrap();
+        drive.busy = true;
+        drive.state = "正在读取网盘文件…".into();
+    }
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("创建 Tokio runtime 失败");
+        runtime.block_on(async move {
+            let result = async {
+                let client = reqwest::Client::builder()
+                    .user_agent("feiwu-rust/0.2")
+                    .build()?;
+                let response = client
+                    .get("https://drive-pc.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=0&_page=1&_size=50&_fetch_total=1&_fetch_sub_dirs=0&_sort=file_type:asc,updated_at:desc&_fetch_full_path=0&fetch_all_file=1&fetch_risk_file_name=1")
+                    .header(reqwest::header::COOKIE, cookie)
+                    .header(reqwest::header::REFERER, "https://pan.quark.cn/")
+                    .header(reqwest::header::ORIGIN, "https://pan.quark.cn")
+                    .send()
+                    .await?;
+                let body = response.bytes().await?;
+                let value: serde_json::Value = serde_json::from_slice(&body)?;
+                let data = value.get("data").unwrap_or(&value);
+                let list = data
+                    .get("list")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let items = list
+                    .into_iter()
+                    .filter_map(|item| {
+                        let name = item
+                            .get("file_name")
+                            .or_else(|| item.get("name"))
+                            .and_then(serde_json::Value::as_str)?
+                            .to_owned();
+                        let dir = item
+                            .get("dir")
+                            .and_then(serde_json::Value::as_bool)
+                            .or_else(|| item.get("file_type").and_then(serde_json::Value::as_i64).map(|value| value == 0))
+                            .unwrap_or(false);
+                        let size = item
+                            .get("size")
+                            .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|value| value.parse().ok())))
+                            .unwrap_or(0);
+                        Some(DriveItem { name, size, dir })
+                    })
+                    .collect::<Vec<_>>();
+                Ok::<Vec<DriveItem>, anyhow::Error>(items)
+            }
+            .await;
+            let mut drive = state.lock().unwrap();
+            drive.busy = false;
+            match result {
+                Ok(items) => {
+                    drive.items = items;
+                    drive.state = if drive.items.is_empty() {
+                        "网盘根目录为空".into()
+                    } else {
+                        String::new()
+                    };
+                }
+                Err(error) => {
+                    drive.items.clear();
+                    drive.state = format!("读取网盘失败：{error}");
+                }
+            }
+        });
+    });
+}
+
+fn open_path(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open").arg(path).spawn();
 }
 
 fn apply_account(state: &mut LoginSnapshot, account: AccountInfo, capacity: Option<(u64, u64)>) {
@@ -1776,6 +2347,12 @@ fn filename_from_url(value: &str) -> String {
         .unwrap_or_else(|| "夸克下载文件".to_owned());
     let mut name = candidate.replace('%', "_");
     name = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    if name.to_ascii_lowercase().ends_with(".bin") {
+        name.truncate(name.len().saturating_sub(4));
+        if name.is_empty() {
+            name = "夸克下载文件".into();
+        }
+    }
     if name == "download" || name == "file" || name.len() > 180 {
         "夸克下载文件".into()
     } else {
@@ -1859,10 +2436,16 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
         spawn_capacity_refresh(Arc::clone(&login_shared));
     }
     let history = Arc::new(Mutex::new(load_history()));
+    let pause_flag = Arc::new(AtomicBool::new(false));
+    let drive = Arc::new(Mutex::new(DriveSnapshot::default()));
+    if let Some(cookie) = load_cookie(&default_cookie_path()).ok().flatten() {
+        spawn_drive_refresh(Arc::clone(&drive), cookie);
+    }
     if !initial_url.is_empty() {
         spawn_download(
             Arc::clone(&shared),
             Arc::clone(&history),
+            Arc::clone(&pause_flag),
             initial_url,
             settings.output_dir.join(filename_from_url(&initial.url)),
             settings.threads,
@@ -1888,6 +2471,8 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
                             Arc::clone(&shared),
                             Arc::clone(&login_shared),
                             Arc::clone(&history),
+                            Arc::clone(&drive),
+                            Arc::clone(&pause_flag),
                             settings.clone(),
                             initial.url.clone(),
                             cx,

@@ -147,6 +147,12 @@ fn filename_from_url(value: &str) -> String {
         .unwrap_or_else(|| "夸克下载文件".to_owned());
     let mut name = candidate.replace('%', "_");
     name = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    if name.to_ascii_lowercase().ends_with(".bin") {
+        name.truncate(name.len().saturating_sub(4));
+        if name.is_empty() {
+            name = "夸克下载文件".into();
+        }
+    }
     if name == "download" || name == "file" || name.len() > 180 {
         "夸克下载文件".into()
     } else {
@@ -174,6 +180,7 @@ async fn run_download(
                     output,
                     threads,
                     cookie,
+                    pause: None,
                 },
                 sender,
             )
