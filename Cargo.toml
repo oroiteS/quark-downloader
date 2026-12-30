@@ -1,0 +1,23 @@
+[package]
+name = "feiwu"
+version = "0.2.0"
+edition = "2024"
+description = "Cross-platform Quark downloader rebuilt in Rust"
+license = "AGPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1"
+gpui = { version = "0.2.2", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+default = []
+gui = ["dep:gpui"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,5 +1,11 @@
 # 飞舞 (feiwu)
 
+## Rust + GPUI 重构
+
+当前分支新增了 `src/` 下的 Rust 下载核心和 GPUI 桌面入口。Go/Wails 版本仍保留在仓库中用于行为对照，Rust 版本复现上游的 Range 探测、自适应分片、并发工作窃取、原子 `.qmeta` 断点和短体指数退避。上游没有额外的文件解密步骤，难点集中在调度与落盘一致性。
+
+Rust 桌面程序的参数格式是 `feiwu <直链> <输出文件> [线程数]`。不启用 GUI feature 时也可以运行无界面核心。Rust 项目禁止在本地编译，核心测试和三平台桌面打包统一由 `.github/workflows/rust-release.yml` 执行。
+
 夸克网盘下载器（Go 实现），基于 [gezi-quark-downloader](https://github.com/huaotem-bot/gezi-quark-downloader) 二次开发。仅支持登录后下载分享链接的文件，不支持下载网盘内文件与获取直链。
 
 ## 安装
