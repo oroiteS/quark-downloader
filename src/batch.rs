@@ -302,9 +302,14 @@ mod tests {
         assert_eq!(path("..", true), root.join("未命名"));
         assert_eq!(path("NUL.txt", false), root.join("_NUL.txt"));
         assert_eq!(path("test", false), root.join("test"));
-        assert_ne!(path("test.qmeta", false), root.join("test.qmeta"));
+        assert_eq!(path("test.qmeta", false), root.join("test (1).qmeta"));
+        // test (1) 的断点文件名也已被占用，两个候选名称都要避开。
+        assert_eq!(path("test", false), root.join("test (2)"));
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        assert_eq!(path("TEST", false), root.join("TEST (1)"));
+        {
+            assert_eq!(path("cover.jpg", false), root.join("cover.jpg"));
+            assert_eq!(path("COVER.jpg", false), root.join("COVER (1).jpg"));
+        }
     }
 
     #[cfg(unix)]
