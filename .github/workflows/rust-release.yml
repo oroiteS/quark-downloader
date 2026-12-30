@@ -58,6 +58,13 @@ jobs:
           mkdir -p dist/AppDir/usr/bin dist/AppDir/usr/share/applications dist/AppDir/usr/share/icons/hicolor/512x512/apps
           cp target/release/feiwu dist/AppDir/usr/bin/feiwu
           cp assets/icon.png dist/AppDir/usr/share/icons/hicolor/512x512/apps/feiwu.png
+          cp assets/icon.png dist/AppDir/feiwu.png
+          cat > dist/AppDir/AppRun <<'APPRUN'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/feiwu" "$@"
+          APPRUN
+          chmod +x dist/AppDir/AppRun
           cat > dist/AppDir/feiwu.desktop <<'DESKTOP'
           [Desktop Entry]
           Type=Application
