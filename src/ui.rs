@@ -183,11 +183,11 @@ impl Palette {
         Self {
             background: rgb(0x403f3f),
             sidebar: rgb(0x343333),
-            surface: rgb(0x4a4848),
-            surface_alt: rgb(0x555252),
-            border: rgb(0x625e5e),
+            surface: rgb(0x484646),
+            surface_alt: rgb(0x535050),
+            border: rgb(0x5f5b5b),
             text: rgb(0xf8f3e5),
-            muted: rgb(0xc1bbb0),
+            muted: rgb(0xbab4aa),
             accent: rgb(0xd9774b),
             accent_text: rgb(0xffffff),
             danger: rgb(0xf28b82),
@@ -495,7 +495,7 @@ impl Render for DownloaderView {
             div()
         };
         let user_menu: gpui::Div = if self.user_menu_open {
-            render_user_menu(&palette, cx)
+            render_user_menu(&account_name, &palette, cx)
         } else {
             div()
         };
@@ -514,16 +514,17 @@ impl Render for DownloaderView {
         div()
             .size_full()
             .flex()
+            .font_family("SF Pro Text")
             .bg(palette.background)
             .text_color(palette.text)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(250.))
+                    .w(px(252.))
                     .h_full()
-                    .p(px(18.))
-                    .gap_4()
+                    .p(px(16.))
+                    .gap_3()
                     .bg(palette.sidebar)
                     .border_r_1()
                     .border_color(palette.border)
@@ -534,37 +535,42 @@ impl Render for DownloaderView {
                             .gap_3()
                             .child(
                                 div()
-                                    .w(px(40.))
-                                    .h(px(40.))
-                                    .rounded_lg()
+                                    .w(px(34.))
+                                    .h(px(34.))
+                                    .rounded_md()
                                     .overflow_hidden()
-                                    .child(img("icon.png").size(px(40.))),
+                                    .child(img("icon.png").size(px(34.))),
                             )
-                            .child(div().text_xl().child("飞舞")),
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child("飞舞"),
+                            ),
                     )
-                    .child(div().h(px(18.)))
+                    .child(div().h(px(14.)).border_b_1().border_color(palette.border))
                     .child(
                         div()
                             .id("nav-tasks")
                             .flex()
                             .items_center()
                             .gap_3()
-                            .h(px(42.))
-                            .px(px(12.))
-                            .rounded_md()
+                            .h(px(40.))
+                            .px(px(10.))
+                            .rounded_lg()
                             .bg(if active_page == Page::Tasks {
-                                palette.accent
+                                palette.surface_alt
                             } else {
                                 palette.sidebar
                             })
                             .text_color(if active_page == Page::Tasks {
-                                palette.accent_text
+                                palette.text
                             } else {
                                 palette.muted
                             })
-                            .hover(|style| style.bg(palette.accent).cursor_pointer())
+                            .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
                             .on_click(cx.listener(Self::show_tasks))
-                            .child(div().text_lg().child("↓"))
+                            .child(div().w(px(22.)).text_lg().child("↓"))
                             .child("下载任务"),
                     )
                     .child(
@@ -573,22 +579,22 @@ impl Render for DownloaderView {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .h(px(42.))
-                            .px(px(12.))
-                            .rounded_md()
+                            .h(px(40.))
+                            .px(px(10.))
+                            .rounded_lg()
                             .bg(if active_page == Page::History {
-                                palette.accent
+                                palette.surface_alt
                             } else {
                                 palette.sidebar
                             })
                             .text_color(if active_page == Page::History {
-                                palette.accent_text
+                                palette.text
                             } else {
                                 palette.muted
                             })
-                            .hover(|style| style.bg(palette.accent).cursor_pointer())
+                            .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
                             .on_click(cx.listener(Self::show_history))
-                            .child(div().text_lg().child("◷"))
+                            .child(div().w(px(22.)).text_lg().child("◷"))
                             .child("下载记录"),
                     )
                     .child(div().flex_1())
@@ -598,20 +604,21 @@ impl Render for DownloaderView {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .p(px(10.))
+                            .p(px(9.))
                             .rounded_lg()
                             .bg(palette.surface)
                             .border_1()
                             .border_color(palette.border)
+                            .shadow_sm()
                             .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
                             .on_click(cx.listener(Self::toggle_user_menu))
                             .child(
                                 div()
-                                    .w(px(34.))
-                                    .h(px(34.))
+                                    .w(px(32.))
+                                    .h(px(32.))
                                     .rounded_full()
                                     .overflow_hidden()
-                                    .child(img(avatar_source).size(px(34.))),
+                                    .child(img(avatar_source).size(px(32.))),
                             )
                             .child(
                                 div()
@@ -669,19 +676,25 @@ impl DownloaderView {
         div()
             .flex()
             .flex_col()
-            .gap_5()
-            .p(px(30.))
-            .child(div().text_2xl().child("下载任务"))
+            .gap_4()
+            .p(px(32.))
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("下载任务"),
+            )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .p(px(22.))
+                    .gap_3()
+                    .p(px(20.))
                     .rounded_xl()
                     .bg(palette.surface)
                     .border_1()
                     .border_color(palette.border)
+                    .shadow_sm()
                     .child(field_label("夸克链接", palette))
                     .child(input_box(
                         "url-input",
@@ -745,18 +758,24 @@ impl DownloaderView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .p(px(22.))
+                    .gap_3()
+                    .p(px(20.))
                     .rounded_xl()
                     .bg(palette.surface)
                     .border_1()
                     .border_color(palette.border)
+                    .shadow_sm()
                     .child(
                         div()
                             .flex()
                             .justify_between()
                             .items_center()
-                            .child(div().text_lg().child("当前任务"))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("当前任务"),
+                            )
                             .child(
                                 div()
                                     .px(px(10.))
@@ -873,9 +892,14 @@ impl DownloaderView {
         div()
             .flex()
             .flex_col()
-            .gap_5()
-            .p(px(30.))
-            .child(div().text_2xl().child("下载记录"))
+            .gap_4()
+            .p(px(32.))
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("下载记录"),
+            )
             .child(records)
     }
 
@@ -928,9 +952,14 @@ impl DownloaderView {
         div()
             .flex()
             .flex_col()
-            .gap_5()
-            .p(px(30.))
-            .child(div().text_2xl().child("设置"))
+            .gap_4()
+            .p(px(32.))
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("设置"),
+            )
             .child(
                 settings_section("外观", palette).child(div().flex().gap_2().children([
                     theme_choice(
@@ -1002,11 +1031,12 @@ fn settings_section(title: &str, palette: &Palette) -> gpui::Div {
         .flex()
         .flex_col()
         .gap_3()
-        .p(px(22.))
+        .p(px(20.))
         .rounded_xl()
         .bg(palette.surface)
         .border_1()
         .border_color(palette.border)
+        .shadow_sm()
         .child(div().text_lg().child(title.to_owned()))
 }
 
@@ -1048,7 +1078,11 @@ fn theme_choice(
         .child(value.label())
 }
 
-fn render_user_menu(palette: &Palette, cx: &mut Context<DownloaderView>) -> gpui::Div {
+fn render_user_menu(
+    account_name: &str,
+    palette: &Palette,
+    cx: &mut Context<DownloaderView>,
+) -> gpui::Div {
     div()
         .absolute()
         .size_full()
@@ -1056,22 +1090,32 @@ fn render_user_menu(palette: &Palette, cx: &mut Context<DownloaderView>) -> gpui
         .flex_col()
         .justify_end()
         .child(
-            div().w(px(270.)).p(px(18.)).child(
+            div().w(px(292.)).p(px(16.)).child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .p(px(8.))
-                    .rounded_lg()
+                    .gap_2()
+                    .p(px(10.))
+                    .rounded_xl()
                     .bg(palette.surface)
                     .border_1()
                     .border_color(palette.border)
+                    .shadow_xl()
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(account_name.to_owned()),
+                    )
+                    .child(div().h(px(1.)).w_full().bg(palette.border))
                     .child(
                         div()
                             .id("menu-settings")
                             .px(px(12.))
-                            .py(px(12.))
-                            .rounded_md()
+                            .py(px(10.))
+                            .rounded_lg()
                             .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
                             .on_click(cx.listener(DownloaderView::open_settings))
                             .child("设置"),
@@ -1080,8 +1124,8 @@ fn render_user_menu(palette: &Palette, cx: &mut Context<DownloaderView>) -> gpui
                         div()
                             .id("menu-logout")
                             .px(px(12.))
-                            .py(px(12.))
-                            .rounded_md()
+                            .py(px(10.))
+                            .rounded_lg()
                             .text_color(palette.danger)
                             .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
                             .on_click(cx.listener(DownloaderView::logout))
@@ -1089,7 +1133,7 @@ fn render_user_menu(palette: &Palette, cx: &mut Context<DownloaderView>) -> gpui
                     ),
             ),
         )
-        .child(div().h(px(86.)).w(px(270.)))
+        .child(div().h(px(82.)).w(px(292.)))
 }
 
 fn render_login_modal(
@@ -1183,7 +1227,8 @@ fn render_login_modal(
 
 fn field_label(title: &str, palette: &Palette) -> impl IntoElement {
     div()
-        .text_sm()
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(palette.muted)
         .child(title.to_owned())
 }
@@ -1212,10 +1257,12 @@ fn input_box(
         .key_context("feiwu-input")
         .track_focus(&focus)
         .w_full()
-        .h(px(40.))
-        .p(px(10.))
-        .rounded_md()
+        .h(px(42.))
+        .p(px(11.))
+        .rounded_lg()
         .bg(palette.surface_alt)
+        .border_1()
+        .border_color(palette.border)
         .text_color(color)
         .on_mouse_down(MouseButton::Left, move |_, window, _| window.focus(&focus))
         .on_key_down(key_listener)
@@ -1228,9 +1275,12 @@ fn button(id: &'static str, label: &str, palette: &Palette) -> gpui::Stateful<gp
         .id(id)
         .px(px(16.))
         .py(px(10.))
-        .rounded_md()
+        .rounded_lg()
         .bg(palette.surface_alt)
         .text_color(palette.text)
+        .border_1()
+        .border_color(palette.border)
+        .shadow_sm()
         .hover(|style| style.bg(palette.accent).cursor_pointer())
         .child(label.to_owned())
 }

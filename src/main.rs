@@ -55,10 +55,11 @@ async fn cli_main(arguments: &[String]) -> Result<()> {
             Ok(())
         }
         Some(url) => {
-            let output = arguments
+            let requested = arguments
                 .get(2)
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("download.bin"));
+                .unwrap_or_else(default_download_dir);
+            let output = resolve_output_path(url, requested);
             let threads = arguments
                 .get(3)
                 .and_then(|value| value.parse().ok())
@@ -106,7 +107,7 @@ async fn run_download_command(arguments: &[String]) -> Result<()> {
         print_usage();
         return Ok(());
     };
-    let Some(output) = arguments.get(1).filter(|value| !value.starts_with('-')) else {
+    let Some(requested) = arguments.get(1).filter(|value| !value.starts_with('-')) else {
         return Err(anyhow!("download 需要输出路径"));
     };
     let threads = arguments
@@ -114,7 +115,43 @@ async fn run_download_command(arguments: &[String]) -> Result<()> {
         .and_then(|value| value.parse().ok())
         .unwrap_or(32usize);
     let cookie_path = parse_cookie_path(arguments.get(3..).unwrap_or(&[]))?;
-    run_download(url.clone(), PathBuf::from(output), threads, cookie_path).await
+    let output = resolve_output_path(url, PathBuf::from(requested));
+    run_download(url.clone(), output, threads, cookie_path).await
+}
+
+fn default_download_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Downloads"))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn resolve_output_path(url: &str, requested: PathBuf) -> PathBuf {
+    let is_existing_directory = requested.is_dir();
+    let has_file_extension = requested.extension().is_some();
+    if is_existing_directory || !has_file_extension {
+        requested.join(filename_from_url(url))
+    } else {
+        requested
+    }
+}
+
+fn filename_from_url(value: &str) -> String {
+    let candidate = url::Url::parse(value)
+        .ok()
+        .and_then(|url| {
+            url.path_segments()
+                .and_then(|mut segments| segments.next_back())
+                .map(ToOwned::to_owned)
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "夸克下载文件".to_owned());
+    let mut name = candidate.replace('%', "_");
+    name = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    if name == "download" || name == "file" || name.len() > 180 {
+        "夸克下载文件".into()
+    } else {
+        name
+    }
 }
 
 async fn run_download(
@@ -186,8 +223,8 @@ fn parse_cookie_path(arguments: &[String]) -> Result<Option<PathBuf>> {
 fn print_usage() {
     println!("飞舞 Rust 下载器\n\n用法：");
     println!("  feiwu                  打开图形界面");
-    println!("  feiwu <直链> <输出> [线程数] 直接下载");
+    println!("  feiwu <直链> [下载文件夹] [线程数] 直接下载");
     println!("  feiwu login [--cookie-file PATH] 终端二维码扫码登录");
-    println!("  feiwu download <直链> <输出> [线程数] [--cookie-file PATH]");
+    println!("  feiwu download <直链> <下载文件夹> [线程数] [--cookie-file PATH]");
     println!("\n环境变量：FEIWU_COOKIE_FILE 可设置默认 Cookie 文件路径");
 }

@@ -4,7 +4,7 @@
 
 当前分支新增了 `src/` 下的 Rust 下载核心和 GPUI 桌面入口。Go/Wails 版本仍保留在仓库中用于行为对照，Rust 版本复现上游的 Range 探测、自适应分片、并发工作窃取、原子 `.qmeta` 断点和短体指数退避。上游没有额外的文件解密步骤，难点集中在调度与落盘一致性。
 
-直接启动 Rust 桌面程序会打开可编辑的 GPUI 窗口，支持在窗口内扫码登录夸克、调用系统保存对话框选择输出文件，也可以使用 `feiwu <直链> <输出文件> [线程数]` 预填并自动开始下载。Linux 无桌面环境使用 `feiwu login` 可在终端渲染 Unicode 二维码，扫码后自动换取并保存 Cookie，再用 `feiwu download <直链> <输出文件> [线程数]` 下载。Cookie 默认保存到 `~/.config/feiwu/cookie`，可用 `FEIWU_COOKIE_FILE` 或 `--cookie-file` 覆盖。
+直接启动 Rust 桌面程序会打开 GPUI 窗口，支持在窗口内扫码登录夸克，并调用系统目录选择器设置默认下载文件夹。输入直链后，程序会根据直链路径自动生成文件名并保存到所选文件夹。Linux 无桌面环境使用 `feiwu login` 可在终端渲染 Unicode 二维码，扫码后自动换取并保存 Cookie，再用 `feiwu download <直链> <下载文件夹> [线程数]` 下载。Cookie 默认保存到 `~/.config/feiwu/cookie`，可用 `FEIWU_COOKIE_FILE` 或 `--cookie-file` 覆盖。
 
 Rust 项目禁止在本地编译，核心测试和三平台桌面打包统一由 `.github/workflows/rust-release.yml` 执行。Actions 会同时生成 macOS DMG、Windows EXE 与 portable.zip、Linux AppImage、Linux tar.gz，以及 Linux、macOS、Windows 命令行压缩包。
 
