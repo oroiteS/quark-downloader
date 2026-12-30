@@ -5,16 +5,16 @@
 
 use anyhow::Result as AnyResult;
 use feiwu::{
-    qrlogin::{
-        default_cookie_path, fetch_capacity, load_cookie, save_cookie, AccountInfo, QrLogin,
-        QrState,
-    },
     DownloadConfig, DownloadEvent, Downloader,
+    qrlogin::{
+        AccountInfo, QrLogin, QrState, default_cookie_path, fetch_capacity, load_cookie,
+        save_cookie,
+    },
 };
 use gpui::{
-    actions, div, img, prelude::*, px, rgb, rgba, size, App, Application, AssetSource, Bounds,
-    ClickEvent, Context, FocusHandle, KeyBinding, KeyDownEvent, MouseButton, PathPromptOptions,
-    SharedString, Window, WindowBounds, WindowOptions,
+    App, Application, AssetSource, Bounds, ClickEvent, Context, FocusHandle, KeyBinding,
+    KeyDownEvent, MouseButton, PathPromptOptions, SharedString, Window, WindowBounds,
+    WindowOptions, actions, div, img, prelude::*, px, rgb, rgba, size,
 };
 use std::{
     borrow::Cow,
@@ -724,10 +724,20 @@ impl DownloaderView {
                                     .child(format!("并发数  {}", self.settings.threads)),
                             )
                             .child(
-                                button("start-download", "开始下载", palette)
-                                    .bg(palette.accent)
-                                    .text_color(palette.accent_text)
-                                    .on_click(cx.listener(Self::start_download)),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        button("start-login", "扫码登录", palette)
+                                            .on_click(cx.listener(Self::start_login)),
+                                    )
+                                    .child(
+                                        button("start-download", "开始下载", palette)
+                                            .bg(palette.accent)
+                                            .text_color(palette.accent_text)
+                                            .on_click(cx.listener(Self::start_download)),
+                                    ),
                             ),
                     ),
             )
@@ -1438,6 +1448,27 @@ fn spawn_qr_login(state: Arc<Mutex<LoginSnapshot>>) {
     });
 }
 
+fn spawn_capacity_refresh(state: Arc<Mutex<LoginSnapshot>>) {
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("创建 Tokio runtime 失败");
+        runtime.block_on(async move {
+            let cookie = load_cookie(&default_cookie_path())
+                .ok()
+                .flatten()
+                .or_else(|| std::env::var("FEIWU_COOKIE").ok());
+            let Some(cookie) = cookie else {
+                return;
+            };
+            if let Ok((total, used)) = fetch_capacity(&cookie).await {
+                let mut state = state.lock().unwrap();
+                state.success = true;
+                state.total_capacity = Some(total);
+                state.used = Some(used);
+            }
+        });
+    });
+}
+
 fn apply_account(state: &mut LoginSnapshot, account: AccountInfo, capacity: Option<(u64, u64)>) {
     state.account_name = account.nickname;
     state.avatar_url = account.avatar_url;
@@ -1595,6 +1626,9 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
     };
     let shared = Arc::new(Mutex::new(initial.clone()));
     let login_shared = Arc::new(Mutex::new(LoginSnapshot::default()));
+    if logged_in {
+        spawn_capacity_refresh(Arc::clone(&login_shared));
+    }
     let history = Arc::new(Mutex::new(load_history()));
     if !initial_url.is_empty() {
         spawn_download(
@@ -1631,12 +1665,14 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
                         )
                     });
                     let weak = view.downgrade();
-                    cx.spawn(async move |cx| loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(250))
-                            .await;
-                        if weak.update(cx, |_, cx| cx.notify()).is_err() {
-                            break;
+                    cx.spawn(async move |cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(250))
+                                .await;
+                            if weak.update(cx, |_, cx| cx.notify()).is_err() {
+                                break;
+                            }
                         }
                     })
                     .detach();
