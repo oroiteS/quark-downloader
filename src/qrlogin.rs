@@ -18,7 +18,7 @@ use tokio::time::sleep;
 
 const UOP_BASE: &str = "https://uop.quark.cn";
 const CLIENT_ID: &str = "532";
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
+pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/3.14.2 Chrome/112.0.5615.165 Electron/24.1.3.8 Safari/537.36 Channel/pckk_other_ch";
 const QR_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_INTERVAL: Duration = Duration::from_millis(1200);
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -70,6 +70,7 @@ struct UopEnvelope {
 pub async fn start_qr_login() -> Result<QrLogin> {
     let client = Client::builder()
         .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(15))
         .pool_max_idle_per_host(8)
         .build()
         .context("创建扫码登录 HTTP 客户端失败")?;
@@ -191,14 +192,7 @@ impl QrLogin {
         if envelope.get("success").and_then(Value::as_bool) != Some(true) {
             return Err(anyhow!("换 Cookie 失败：账号响应未确认成功"));
         }
-        let account = AccountInfo {
-            nickname: value_string(&envelope, "nickname").unwrap_or_default(),
-            avatar_url: value_string(&envelope, "avatarUri")
-                .or_else(|| value_string(&envelope, "avatar_url"))
-                .or_else(|| value_string(&envelope, "avatarUrl"))
-                .or_else(|| value_string(&envelope, "avatar"))
-                .unwrap_or_default(),
-        };
+        let account = parse_account(&envelope);
         let followups = [
             "https://pan.quark.cn/list".to_string(),
             "https://drive-pc.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=0&_page=1&_size=50&_fetch_total=1&_sort=file_type:asc,updated_at:desc".to_string(),
@@ -299,11 +293,15 @@ impl QrLogin {
 pub async fn fetch_capacity(cookie: &str) -> Result<(u64, u64)> {
     let client = Client::builder()
         .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(12))
         .build()
         .context("创建容量查询 HTTP 客户端失败")?;
     let response = client
         .get("https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&uc_param_str=&fetch_subscribe=true")
         .header(header::COOKIE, cookie)
+        .header(header::REFERER, "https://pan.quark.cn/")
+        .header(header::ACCEPT, "application/json, text/plain, */*")
+        .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9")
         .send()
         .await
         .context("查询网盘容量失败")?;
@@ -312,24 +310,65 @@ pub async fn fetch_capacity(cookie: &str) -> Result<(u64, u64)> {
     }
     let body = response.bytes().await.context("读取网盘容量响应失败")?;
     let envelope: Value = serde_json::from_slice(&body).context("解析网盘容量响应失败")?;
-    let data = envelope.get("data").unwrap_or(&envelope);
-    let total = value_u64(data, "total_capacity").unwrap_or(0)
-        + value_u64(data, "secret_total_capacity").unwrap_or(0);
-    let used = value_u64(data, "use_capacity").unwrap_or(0)
-        + value_u64(data, "secret_use_capacity").unwrap_or(0);
-    Ok((total, used))
+    parse_capacity(&envelope)
+}
+
+fn parse_capacity(envelope: &Value) -> Result<(u64, u64)> {
+    // 普通空间和保密空间是不同的口径。优先展示网盘本身的用量，不能相加。
+    let data = envelope.get("data").unwrap_or(envelope);
+    for (total_key, used_keys) in [
+        (
+            "total_capacity",
+            &["use_capacity", "used_capacity", "used"][..],
+        ),
+        ("total", &["used", "used_capacity", "use_capacity"][..]),
+        ("secret_total_capacity", &["secret_use_capacity"][..]),
+    ] {
+        if let Some(total) = value_u64(data, total_key).filter(|v| *v > 0) {
+            let used = used_keys
+                .iter()
+                .find_map(|key| value_u64(data, key))
+                .context("未返回已用空间")?;
+            return Ok((total, used));
+        }
+    }
+    Err(anyhow!("未返回网盘容量"))
+}
+
+fn parse_account(value: &Value) -> AccountInfo {
+    let pick = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| value_string(value, key))
+            .unwrap_or_default()
+    };
+    AccountInfo {
+        nickname: pick(&["nickname", "nickName", "nick_name"]),
+        avatar_url: pick(&[
+            "avatarUri",
+            "avatar_uri",
+            "avatarUrl",
+            "avatar_url",
+            "avatar",
+            "headimgurl",
+            "head_url",
+            "portrait",
+        ]),
+    }
 }
 
 /// 使用现有 Cookie 读取当前账号的昵称和头像。
 pub async fn fetch_account_info(cookie: &str) -> Result<AccountInfo> {
     let client = Client::builder()
         .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(12))
         .build()
         .context("创建账号信息 HTTP 客户端失败")?;
     let response = client
-        .get("https://pan.quark.cn/account/info")
+        .get("https://pan.quark.cn/account/info?fr=pc&platform=pc")
         .header(header::COOKIE, cookie)
         .header(header::REFERER, "https://pan.quark.cn/")
+        .header(header::ACCEPT, "application/json, text/plain, */*")
+        .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9")
         .send()
         .await
         .context("查询账号信息失败")?;
@@ -341,17 +380,13 @@ pub async fn fetch_account_info(cookie: &str) -> Result<AccountInfo> {
         .await
         .context("读取账号信息响应失败")
         .and_then(|body| serde_json::from_slice(&body).context("解析账号信息响应失败"))?;
-    if envelope.get("success").and_then(Value::as_bool) != Some(true) {
-        return Err(anyhow!("账号信息响应未确认成功"));
+    let info = parse_account(&envelope);
+    if envelope.get("success").and_then(Value::as_bool) == Some(false)
+        || (info.nickname.is_empty() && info.avatar_url.is_empty())
+    {
+        return Err(anyhow!("未获取到账号资料"));
     }
-    Ok(AccountInfo {
-        nickname: value_string(&envelope, "nickname").unwrap_or_default(),
-        avatar_url: value_string(&envelope, "avatarUri")
-            .or_else(|| value_string(&envelope, "avatar_url"))
-            .or_else(|| value_string(&envelope, "avatarUrl"))
-            .or_else(|| value_string(&envelope, "avatar"))
-            .unwrap_or_default(),
-    })
+    Ok(info)
 }
 
 /// 将 Cookie 写入指定文件，供 GUI 或下载命令复用。
@@ -419,16 +454,19 @@ fn member_string(data: Option<&Value>, key: &str) -> Option<String> {
 }
 
 fn value_string(value: &Value, key: &str) -> Option<String> {
-    value
-        .get("data")
-        .and_then(|data| {
-            data.get(key)
-                .or_else(|| data.get("members").and_then(|members| members.get(key)))
-        })
-        .or_else(|| value.get(key))
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
+    let data = value.get("data").unwrap_or(value);
+    [
+        Some(data),
+        data.get("members"),
+        data.get("user"),
+        Some(value),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|node| node.get(key)?.as_str())
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .map(str::to_owned)
 }
 
 fn value_u64(value: &Value, key: &str) -> Option<u64> {
@@ -473,5 +511,28 @@ mod tests {
     #[test]
     fn encodes_scan_token() {
         assert_eq!(percent_encode("a+b"), "a%2Bb");
+    }
+
+    #[test]
+    fn profile_fields_can_be_nested() {
+        let info = parse_account(&serde_json::json!({
+            "data": {"nickname": " ", "members":{"nickName":" 小鱼 "}, "avatarUri":"//image.quark.cn/a"}
+        }));
+        assert_eq!(info.nickname, "小鱼");
+        assert_eq!(info.avatar_url, "//image.quark.cn/a");
+    }
+
+    #[test]
+    fn capacity_does_not_double_count_private_storage() {
+        let response = serde_json::json!({"data":{
+            "total_capacity":"100", "use_capacity":0,
+            "secret_total_capacity":100, "secret_use_capacity":50
+        }});
+        assert_eq!(parse_capacity(&response).unwrap(), (100, 0));
+        assert!(parse_capacity(&serde_json::json!({"data":{}})).is_err());
+        assert_eq!(
+            parse_capacity(&serde_json::json!({"total":32,"used":"4"})).unwrap(),
+            (32, 4)
+        );
     }
 }

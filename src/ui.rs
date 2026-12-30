@@ -3,7 +3,13 @@
 //! GPUI 界面只负责任务编排和展示。下载核心、扫码协议和命令行入口都继续
 //! 复用同一套 Rust 模块，桌面端不会另写一套下载逻辑。
 
+mod account;
+mod files;
+mod theme;
+
+use account::LoginSnapshot;
 use anyhow::{Context as AnyhowContext, Result as AnyResult};
+use feiwu::cloud::{self, Cloud, File, Source};
 use feiwu::{
     DownloadConfig, DownloadEvent, Downloader,
     qrlogin::{
@@ -11,15 +17,16 @@ use feiwu::{
         load_cookie, save_cookie,
     },
 };
+use files::Browser;
 use gpui::{
     App, Application, AssetSource, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
     Image, ImageFormat, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, PathPromptOptions, Pixels, Point, ShapedLine, SharedString, Style,
     TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowOptions, actions, div,
-    fill, img, prelude::*, px, relative, rgb, rgba, size,
+    fill, img, prelude::*, px, relative, rgb, size,
 };
-use qrcode::{Color as QrColor, QrCode};
+use qrcode::QrCode;
 use std::{
     borrow::Cow,
     fs,
@@ -33,6 +40,7 @@ use std::{
     thread,
     time::Duration,
 };
+use theme::*;
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
@@ -63,7 +71,7 @@ impl AssetSource for FeiwuAssets {
         if path == "icon.png" {
             return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icon.png"))));
         }
-        Ok(None)
+        Ok(icon_asset(path).map(Cow::Owned))
     }
 
     fn list(&self, _path: &str) -> AnyResult<Vec<SharedString>> {
@@ -76,6 +84,7 @@ enum Page {
     Home,
     Tasks,
     History,
+    Login,
     Settings,
 }
 
@@ -176,94 +185,19 @@ struct Snapshot {
     written: u64,
     total: u64,
     state: String,
-    logged_in: bool,
     logs: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
-struct LoginSnapshot {
-    qr_modules: Vec<bool>,
-    qr_size: usize,
-    scan_url: String,
-    state: String,
-    visible: bool,
-    busy: bool,
-    success: bool,
-    account_name: String,
-    avatar_url: String,
-    used: Option<u64>,
-    total_capacity: Option<u64>,
+impl Snapshot {
+    fn active(&self) -> bool {
+        matches!(self.state.as_str(), "准备下载" | "下载中" | "已暂停")
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 struct HistoryItem {
     path: String,
     status: String,
-}
-
-#[derive(Debug, Clone, Default)]
-struct DriveItem {
-    name: String,
-    size: u64,
-    dir: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-struct DriveSnapshot {
-    busy: bool,
-    state: String,
-    items: Vec<DriveItem>,
-}
-
-struct Palette {
-    background: gpui::Rgba,
-    sidebar: gpui::Rgba,
-    surface: gpui::Rgba,
-    surface_alt: gpui::Rgba,
-    border: gpui::Rgba,
-    text: gpui::Rgba,
-    muted: gpui::Rgba,
-    accent: gpui::Rgba,
-    accent_soft: gpui::Rgba,
-    accent_text: gpui::Rgba,
-    success: gpui::Rgba,
-    danger: gpui::Rgba,
-}
-
-impl Palette {
-    fn dark() -> Self {
-        Self {
-            background: rgb(0x403f3f),
-            sidebar: rgb(0x343333),
-            surface: rgb(0x484646),
-            surface_alt: rgb(0x535050),
-            border: rgb(0x5f5b5b),
-            text: rgb(0xf8f3e5),
-            muted: rgb(0xbab4aa),
-            accent: rgb(0xd9774b),
-            accent_soft: rgba(0xd9774b24),
-            accent_text: rgb(0xffffff),
-            success: rgb(0x66c39b),
-            danger: rgb(0xf28b82),
-        }
-    }
-
-    fn light() -> Self {
-        Self {
-            background: rgb(0xf8f3e5),
-            sidebar: rgb(0xeee7d8),
-            surface: rgb(0xffffff),
-            surface_alt: rgb(0xf1eadc),
-            border: rgb(0xd9cfbd),
-            text: rgb(0x403f3f),
-            muted: rgb(0x81786d),
-            accent: rgb(0xc45e36),
-            accent_soft: rgba(0xc45e3622),
-            accent_text: rgb(0xffffff),
-            success: rgb(0x2e8b67),
-            danger: rgb(0xb7443a),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -278,8 +212,8 @@ struct InputStyle {
 impl InputStyle {
     fn from_palette(palette: &Palette) -> Self {
         Self {
-            background: palette.surface_alt,
-            border: palette.border,
+            background: palette.surface,
+            border: palette.outline,
             text: palette.text,
             muted: palette.muted,
             accent: palette.accent,
@@ -296,6 +230,7 @@ struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    scroll_x: Pixels,
     is_selecting: bool,
     style: InputStyle,
 }
@@ -317,14 +252,9 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.),
             is_selecting: false,
-            style: InputStyle {
-                background: rgb(0x535050),
-                border: rgb(0x5f5b5b),
-                text: rgb(0xf8f3e5),
-                muted: rgb(0xbab4aa),
-                accent: rgb(0xd9774b),
-            },
+            style: InputStyle::from_palette(&Palette::dark()),
         }
     }
 
@@ -430,7 +360,7 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+            self.replace_text_in_range(None, &text.replace(['\n', '\r'], " "), window, cx);
         }
     }
 
@@ -479,7 +409,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -642,11 +572,11 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             gpui::point(
-                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.left() - self.scroll_x + last_layout.x_for_index(range.start),
                 bounds.top(),
             ),
             gpui::point(
-                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.left() - self.scroll_x + last_layout.x_for_index(range.end),
                 bounds.bottom(),
             ),
         ))
@@ -660,7 +590,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        let utf8_index = last_layout.index_for_x(line_point.x + self.scroll_x)?;
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -676,6 +606,7 @@ struct TextElement {
 }
 
 struct TextElementState {
+    scroll_x: Pixels,
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
@@ -772,12 +703,24 @@ impl gpui::Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
         let cursor_pos = line.x_for_index(cursor);
+        // 长链接只在输入框内部横向滚动，光标、选区和鼠标命中共用偏移。
+        let visible = (bounds.size.width - px(2.)).max(px(0.));
+        let scroll_x = if input.focus_handle.is_focused(window) {
+            input
+                .scroll_x
+                .min(cursor_pos)
+                .max(cursor_pos - visible)
+                .min((line.width - visible).max(px(0.)))
+        } else {
+            px(0.)
+        };
+        let left = bounds.left() - scroll_x;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        gpui::point(bounds.left() + cursor_pos, bounds.top()),
+                        gpui::point(left + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
                     input.style.accent,
@@ -787,21 +730,16 @@ impl gpui::Element for TextElement {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        gpui::point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        gpui::point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
+                        gpui::point(left + line.x_for_index(selected_range.start), bounds.top()),
+                        gpui::point(left + line.x_for_index(selected_range.end), bounds.bottom()),
                     ),
-                    rgba(0xd9774b55),
+                    gpui::Hsla::from(input.style.accent).opacity(0.34),
                 )),
                 None,
             )
         };
         TextElementState {
+            scroll_x,
             line: Some(line),
             cursor,
             selection,
@@ -828,8 +766,13 @@ impl gpui::Element for TextElement {
             window.paint_quad(selection);
         }
         let line = prepaint.line.take().unwrap();
-        line.paint(bounds.origin, window.line_height(), window, cx)
-            .unwrap();
+        line.paint(
+            gpui::point(bounds.left() - prepaint.scroll_x, bounds.top()),
+            window.line_height(),
+            window,
+            cx,
+        )
+        .unwrap();
         if focus_handle.is_focused(window) {
             if let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);
@@ -838,6 +781,7 @@ impl gpui::Element for TextElement {
         self.input.update(cx, |input, _| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_x = prepaint.scroll_x;
         });
     }
 }
@@ -847,7 +791,8 @@ impl Render for TextInput {
         let style = self.style;
         div()
             .w_full()
-            .h(px(46.))
+            .h(px(40.))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .key_context("feiwu-input")
@@ -875,6 +820,7 @@ impl Render for TextInput {
             .bg(style.background)
             .border_1()
             .border_color(style.border)
+            .focus(|s| s.border_color(style.accent))
             .line_height(px(22.))
             .text_size(px(15.))
             .child(
@@ -883,6 +829,8 @@ impl Render for TextInput {
                     .h_full()
                     .flex()
                     .items_center()
+                    .min_w(px(0.))
+                    .overflow_hidden()
                     .child(TextElement { input: cx.entity() }),
             )
     }
@@ -892,11 +840,15 @@ struct DownloaderView {
     snapshot: Arc<Mutex<Snapshot>>,
     login: Arc<Mutex<LoginSnapshot>>,
     history: Arc<Mutex<Vec<HistoryItem>>>,
-    drive: Arc<Mutex<DriveSnapshot>>,
+    drive: Arc<Mutex<Browser>>,
+    share: Arc<Mutex<Browser>>,
+    revision: u64,
+    code_input: Entity<TextInput>,
     settings: SettingsState,
     page: Page,
     user_menu_open: bool,
     thread_menu_open: bool,
+    confirm_clear: bool,
     home_tab: HomeTab,
     pause_flag: Arc<AtomicBool>,
     output_dir: String,
@@ -908,7 +860,7 @@ impl DownloaderView {
         snapshot: Arc<Mutex<Snapshot>>,
         login: Arc<Mutex<LoginSnapshot>>,
         history: Arc<Mutex<Vec<HistoryItem>>>,
-        drive: Arc<Mutex<DriveSnapshot>>,
+        code_input: Entity<TextInput>,
         pause_flag: Arc<AtomicBool>,
         settings: SettingsState,
         url_input: Entity<TextInput>,
@@ -917,12 +869,16 @@ impl DownloaderView {
             snapshot,
             login,
             history,
-            drive,
+            drive: Default::default(),
+            share: Default::default(),
+            revision: 0,
+            code_input,
             output_dir: settings.output_dir.display().to_string(),
             settings,
             page: Page::Home,
             user_menu_open: false,
             thread_menu_open: false,
+            confirm_clear: false,
             home_tab: HomeTab::Share,
             pause_flag,
             url_input,
@@ -957,47 +913,8 @@ impl DownloaderView {
         cx.notify();
     }
 
-    fn select_drive_tab(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.home_tab = HomeTab::Drive;
-        if !self.drive.lock().unwrap().busy {
-            let cookie = load_cookie(&default_cookie_path()).ok().flatten();
-            if let Some(cookie) = cookie {
-                spawn_drive_refresh(Arc::clone(&self.drive), cookie);
-            }
-        }
-        cx.notify();
-    }
-
-    fn refresh_drive(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let cookie = load_cookie(&default_cookie_path()).ok().flatten();
-        if let Some(cookie) = cookie {
-            spawn_drive_refresh(Arc::clone(&self.drive), cookie);
-        } else {
-            let mut drive = self.drive.lock().unwrap();
-            drive.state = "请先登录夸克".into();
-        }
-        cx.notify();
-    }
-
     fn open_settings(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Settings;
-        self.user_menu_open = false;
-        cx.notify();
-    }
-
-    fn logout(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let _ = fs::remove_file(default_cookie_path());
-        let _ = fs::remove_file(account_profile_path());
-        self.snapshot.lock().unwrap().logged_in = false;
-        let mut login = self.login.lock().unwrap();
-        login.success = false;
-        login.account_name.clear();
-        login.avatar_url.clear();
-        login.used = None;
-        login.total_capacity = None;
-        let mut drive = self.drive.lock().unwrap();
-        drive.items.clear();
-        drive.state.clear();
         self.user_menu_open = false;
         cx.notify();
     }
@@ -1024,74 +941,6 @@ impl DownloaderView {
         .detach();
     }
 
-    fn start_login(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let mut login = self.login.lock().unwrap();
-        if login.busy {
-            return;
-        }
-        login.visible = true;
-        login.busy = true;
-        login.success = false;
-        login.qr_modules.clear();
-        login.qr_size = 0;
-        login.scan_url.clear();
-        login.state = "正在获取二维码…".into();
-        let state = Arc::clone(&self.login);
-        let drive = Arc::clone(&self.drive);
-        drop(login);
-        spawn_qr_login(state, drive);
-        cx.notify();
-    }
-
-    fn close_login(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.login.lock().unwrap().visible = false;
-        cx.notify();
-    }
-
-    fn start_download(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let url = self.url_input.read(cx).content_string().trim().to_owned();
-        if url.is_empty() {
-            self.snapshot.lock().unwrap().state = "请输入夸克链接".into();
-            cx.notify();
-            return;
-        }
-        if self.output_dir.trim().is_empty() {
-            self.snapshot.lock().unwrap().state = "请选择下载文件夹".into();
-            cx.notify();
-            return;
-        }
-        let output_dir = PathBuf::from(self.output_dir.trim());
-        let output_file = output_dir.join(filename_from_url(&url));
-        let threads = self.settings.threads;
-        {
-            let mut snapshot = self.snapshot.lock().unwrap();
-            if matches!(snapshot.state.as_str(), "准备下载" | "下载中" | "已暂停") {
-                return;
-            }
-            snapshot.url = url.clone();
-            snapshot.output_dir = output_dir.display().to_string();
-            snapshot.output_file = output_file.display().to_string();
-            snapshot.threads = threads;
-            snapshot.written = 0;
-            snapshot.total = 0;
-            snapshot.state = "准备下载".into();
-            snapshot
-                .logs
-                .push(format!("准备下载：{}", filename_from_url(&url)));
-        }
-        self.pause_flag.store(false, Ordering::Relaxed);
-        spawn_download(
-            Arc::clone(&self.snapshot),
-            Arc::clone(&self.history),
-            Arc::clone(&self.pause_flag),
-            url,
-            output_file,
-            threads,
-        );
-        self.page = Page::Tasks;
-        cx.notify();
-    }
-
     fn pause_download(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.snapshot.lock().unwrap().state == "下载中" {
             self.pause_flag.store(true, Ordering::Relaxed);
@@ -1113,9 +962,11 @@ impl DownloaderView {
     }
 
     fn clear_completed(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_clear = false;
         let mut history = self.history.lock().unwrap();
         history.retain(|item| item.status != "已完成");
         save_history(&history);
+        drop(history);
         let mut snapshot = self.snapshot.lock().unwrap();
         if snapshot.state == "已完成" {
             snapshot.output_file.clear();
@@ -1129,11 +980,16 @@ impl DownloaderView {
     }
 
     fn open_download_dir(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        open_path(&self.settings.output_dir);
-        self.snapshot.lock().unwrap().logs.push(format!(
-            "打开下载目录：{}",
-            self.settings.output_dir.display()
-        ));
+        let mut snapshot = self.snapshot.lock().unwrap();
+        let dir = if snapshot.output_file.is_empty() {
+            self.settings.output_dir.clone()
+        } else {
+            PathBuf::from(&snapshot.output_dir)
+        };
+        open_path(&dir);
+        snapshot
+            .logs
+            .push(format!("打开下载目录：{}", dir.display()));
         cx.notify();
     }
 
@@ -1166,896 +1022,452 @@ impl DownloaderView {
         self.thread_menu_open = !self.thread_menu_open;
         cx.notify();
     }
-
-    fn thread_1(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_threads(1, cx);
-    }
-    fn thread_2(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_threads(2, cx);
-    }
-    fn thread_4(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_threads(4, cx);
-    }
-    fn thread_8(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_threads(8, cx);
-    }
-    fn thread_16(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_threads(16, cx);
-    }
-    fn thread_32(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_threads(32, cx);
-    }
-    fn thread_64(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_threads(64, cx);
-    }
-    fn thread_128(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_threads(128, cx);
-    }
-    fn thread_256(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.select_threads(256, cx);
-    }
 }
 
 impl Render for DownloaderView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.snapshot.lock().unwrap().clone();
         let login = self.login.lock().unwrap().clone();
-        let history = self.history.lock().unwrap().clone();
-        let drive = self.drive.lock().unwrap().clone();
+        if login.revision != self.revision {
+            self.revision = login.revision;
+            self.drive = Default::default();
+            self.share = Default::default();
+            if self.home_tab == HomeTab::Drive {
+                self.load_drive();
+            }
+        }
         let dark = match self.settings.theme {
             ThemeChoice::Dark => true,
             ThemeChoice::Light => false,
-            ThemeChoice::System => system_is_dark(),
+            ThemeChoice::System => matches!(
+                window.appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            ),
         };
         let palette = if dark {
             Palette::dark()
         } else {
             Palette::light()
         };
-        let input_style = InputStyle::from_palette(&palette);
-        self.url_input
-            .update(cx, |input, _| input.set_style(input_style));
-        let logged_in = snapshot.logged_in || login.success;
-        let account_name = if !login.account_name.is_empty() {
-            login.account_name.clone()
-        } else if logged_in {
-            "夸克用户".to_owned()
-        } else {
-            "未登录".to_owned()
-        };
-        let storage = match (login.used, login.total_capacity) {
-            (Some(used), Some(total)) => {
-                format!("{} / {}", format_bytes(used), format_bytes(total))
-            }
-            _ if logged_in => "容量读取中".to_owned(),
-            _ => "登录后显示容量".to_owned(),
-        };
-        let login_modal: gpui::Div = if login.visible {
-            render_login_modal(&login, &palette, cx)
-        } else {
-            div()
-        };
-        let user_menu: gpui::Div = if self.user_menu_open {
-            render_user_menu(&account_name, &palette, cx)
-        } else {
-            div()
-        };
+        let p = &palette;
+        for field in [&self.url_input, &self.code_input] {
+            field.update(cx, |input, _| input.set_style(InputStyle::from_palette(p)));
+        }
+        if self.page != Page::Tasks {
+            self.confirm_clear = false;
+        }
         let page_content = match self.page {
-            Page::Home => self.render_home(
-                &snapshot,
-                &login,
-                &drive,
-                &account_name,
-                &storage,
-                &palette,
-                cx,
-            ),
-            Page::Tasks => self.render_tasks(&snapshot, &palette, cx),
-            Page::History => self.render_history(&history, &palette),
-            Page::Settings => self.render_settings(&palette, cx),
+            Page::Home => self.render_home(&login, &snapshot, p, cx),
+            Page::Tasks => self.render_tasks(&snapshot, p, cx),
+            Page::History => self.render_history(&self.history.lock().unwrap(), p),
+            Page::Login => self.render_login(&login, p, cx),
+            Page::Settings => self.render_settings(p, cx),
         };
-        let active_page = self.page;
-        let avatar_source = normalize_avatar_url(&login.avatar_url);
-
-        div()
-            .size_full()
+        let nav = |page: Page, id: &'static str, glyph: &'static str, title: &'static str| {
+            let selected = self.page == page;
+            let color = if selected { p.accent } else { p.text };
+            control(id, p)
+                .h(px(44.))
+                .gap_3()
+                .text_color(color)
+                .when(selected, |s| {
+                    s.bg(p.accent_soft).font_weight(gpui::FontWeight::SEMIBOLD)
+                })
+                .child(icon(glyph, if selected { p.accent } else { p.muted }, 20.))
+                .child(title)
+        };
+        let sidebar = div()
             .flex()
-            .font_family("SF Pro Text")
-            .bg(palette.background)
-            .text_color(palette.text)
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(240.))
+            .h_full()
+            .px(px(12.))
+            .py(px(14.))
+            .gap_1()
+            .bg(p.sidebar)
+            .border_r_1()
+            .border_color(p.border)
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .w(px(236.))
-                    .h_full()
-                    .p(px(20.))
-                    .gap_4()
-                    .bg(palette.sidebar)
-                    .border_r_1()
-                    .border_color(palette.border)
+                    .items_center()
+                    .gap_3()
+                    .p(px(12.))
+                    .mb(px(16.))
+                    .child(img(app_icon()).size(px(38.)).rounded_lg())
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap_3()
-                            .px(px(4.))
-                            .child(
-                                div()
-                                    .w(px(34.))
-                                    .h(px(34.))
-                                    .rounded_lg()
-                                    .overflow_hidden()
-                                    .shadow_sm()
-                                    .child(img(app_icon()).size(px(34.))),
-                            )
+                            .flex_col()
                             .child(
                                 div()
                                     .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child("飞舞"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .px(px(4.))
-                            .child("夸克下载"),
-                    )
-                    .child(div().h(px(1.)).w_full().bg(palette.border))
-                    .child(
-                        div()
-                            .id("nav-home")
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .h(px(44.))
-                            .px(px(10.))
-                            .rounded_lg()
-                            .bg(if active_page == Page::Home {
-                                palette.accent_soft
-                            } else {
-                                palette.sidebar
-                            })
-                            .text_color(if active_page == Page::Home {
-                                palette.text
-                            } else {
-                                palette.muted
-                            })
-                            .hover(|style| style.bg(palette.accent_soft).cursor_pointer())
-                            .on_click(cx.listener(Self::show_home))
-                            .child(
-                                div()
-                                    .w(px(24.))
-                                    .h(px(24.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .bg(if active_page == Page::Home {
-                                        palette.accent
-                                    } else {
-                                        palette.surface_alt
-                                    })
-                                    .text_color(if active_page == Page::Home {
-                                        palette.accent_text
-                                    } else {
-                                        palette.muted
-                                    })
-                                    .child("⌂"),
                             )
-                            .child("下载"),
-                    )
-                    .child(
-                        div()
-                            .id("nav-tasks")
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .h(px(44.))
-                            .px(px(10.))
-                            .rounded_lg()
-                            .bg(if active_page == Page::Tasks {
-                                palette.accent_soft
-                            } else {
-                                palette.sidebar
-                            })
-                            .text_color(if active_page == Page::Tasks {
-                                palette.text
-                            } else {
-                                palette.muted
-                            })
-                            .hover(|style| style.bg(palette.accent_soft).cursor_pointer())
-                            .on_click(cx.listener(Self::show_tasks))
-                            .child(
-                                div()
-                                    .w(px(24.))
-                                    .h(px(24.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .bg(if active_page == Page::Tasks {
-                                        palette.accent
-                                    } else {
-                                        palette.surface_alt
-                                    })
-                                    .text_color(if active_page == Page::Tasks {
-                                        palette.accent_text
-                                    } else {
-                                        palette.muted
-                                    })
-                                    .child("↓"),
-                            )
-                            .child("任务"),
-                    )
-                    .child(
-                        div()
-                            .id("nav-history")
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .h(px(44.))
-                            .px(px(10.))
-                            .rounded_lg()
-                            .bg(if active_page == Page::History {
-                                palette.accent_soft
-                            } else {
-                                palette.sidebar
-                            })
-                            .text_color(if active_page == Page::History {
-                                palette.text
-                            } else {
-                                palette.muted
-                            })
-                            .hover(|style| style.bg(palette.accent_soft).cursor_pointer())
-                            .on_click(cx.listener(Self::show_history))
-                            .child(
-                                div()
-                                    .w(px(24.))
-                                    .h(px(24.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .bg(if active_page == Page::History {
-                                        palette.accent
-                                    } else {
-                                        palette.surface_alt
-                                    })
-                                    .text_color(if active_page == Page::History {
-                                        palette.accent_text
-                                    } else {
-                                        palette.muted
-                                    })
-                                    .child("◷"),
-                            )
-                            .child("下载记录"),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("user-card")
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .p(px(10.))
-                            .rounded_xl()
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.border)
-                            .shadow_sm()
-                            .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
-                            .on_click(cx.listener(Self::toggle_user_menu))
-                            .child(
-                                div()
-                                    .w(px(34.))
-                                    .h(px(34.))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .child(avatar_image(avatar_source.as_deref(), 34.)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .flex_1()
-                                    .child(div().text_sm().child(account_name))
-                                    .child(
-                                        div().text_xs().text_color(palette.muted).child(storage),
-                                    ),
-                            )
-                            .child(div().text_sm().text_color(palette.muted).child("⌄")),
+                            .child(div().text_xs().text_color(p.muted).child("夸克网盘下载器")),
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .id("main-scroll")
-                    .overflow_scroll()
-                    .child(page_content),
+                nav(Page::Home, "nav-home", "download", "下载")
+                    .on_click(cx.listener(Self::show_home)),
             )
-            .child(user_menu)
-            .child(login_modal)
+            .child(
+                nav(Page::Tasks, "nav-tasks", "tasks", "任务")
+                    .on_click(cx.listener(Self::show_tasks)),
+            )
+            .child(
+                nav(Page::History, "nav-history", "history", "下载记录")
+                    .on_click(cx.listener(Self::show_history)),
+            )
+            .child(
+                nav(Page::Login, "nav-login", "user", "登录")
+                    .on_click(cx.listener(Self::show_login)),
+            )
+            .child(div().flex_1())
+            .child(div().h(px(1.)).w_full().bg(p.border))
+            .child(login.card(p, cx));
+        div()
+            .size_full()
+            .flex()
+            .bg(p.background)
+            .text_color(p.text)
+            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "tab" => {
+                        if event.keystroke.modifiers.shift {
+                            window.focus_prev();
+                        } else {
+                            window.focus_next();
+                        }
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        view.user_menu_open = false;
+                        view.thread_menu_open = false;
+                        view.confirm_clear = false;
+                        cx.notify();
+                    }
+                    "enter"
+                        if view.page == Page::Home
+                            && view.home_tab == HomeTab::Share
+                            && [&view.url_input, &view.code_input]
+                                .iter()
+                                .any(|field| field.read(cx).focus_handle.is_focused(window)) =>
+                    {
+                        view.parse_share(window, cx)
+                    }
+                    _ => {}
+                }
+            }))
+            .child(sidebar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .id(("main-scroll", self.page as usize))
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(1100.))
+                            .mx_auto()
+                            .when(self.page == Page::Home, |el| el.h_full())
+                            .child(page_content),
+                    ),
+            )
+            .when(self.user_menu_open, |el| {
+                el.child(render_user_menu(&login, p, cx))
+            })
     }
 }
 
 impl DownloaderView {
-    fn render_home(
-        &mut self,
-        snapshot: &Snapshot,
-        login: &LoginSnapshot,
-        drive: &DriveSnapshot,
-        account_name: &str,
-        storage: &str,
-        palette: &Palette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let share_active = self.home_tab == HomeTab::Share;
-        let logged_in = snapshot.logged_in || login.success;
-        let drive_body = if !logged_in {
+    fn render_tasks(&self, snapshot: &Snapshot, p: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let failed = snapshot.state.starts_with("错误");
+        let color = if failed {
+            p.danger
+        } else if snapshot.state == "已完成" {
+            p.success
+        } else if snapshot.state == "已暂停" {
+            p.accent
+        } else {
+            p.text
+        };
+        let progress = if snapshot.total == 0 {
+            0.
+        } else {
+            (snapshot.written as f32 / snapshot.total as f32).clamp(0., 1.)
+        };
+        let mut commands = div().flex().flex_wrap().items_center().gap_2();
+        if snapshot.state == "已暂停" {
+            commands = commands.child(
+                primary("resume-download", "继续下载", p)
+                    .on_click(cx.listener(Self::resume_download)),
+            );
+        } else if snapshot.state == "下载中" {
+            commands = commands.child(
+                button("pause-download", "暂停下载", p).on_click(cx.listener(Self::pause_download)),
+            );
+        }
+        commands = commands
+            .child(
+                button("open-download-dir", "打开下载文件夹", p)
+                    .on_click(cx.listener(Self::open_download_dir)),
+            )
+            .child(button("task-history", "下载记录", p).on_click(cx.listener(Self::show_history)));
+        if !self.history.lock().unwrap().is_empty() {
+            commands =
+                if self.confirm_clear {
+                    commands
+                        .child(button("cancel-clear", "取消", p).on_click(cx.listener(
+                            |view, _, _, cx| {
+                                view.confirm_clear = false;
+                                cx.notify();
+                            },
+                        )))
+                        .child(
+                            button("confirm-clear", "确认清空记录", p)
+                                .text_color(p.danger)
+                                .on_click(cx.listener(Self::clear_completed)),
+                        )
+                } else {
+                    commands.child(button("clear-completed", "清空已完成", p).on_click(
+                        cx.listener(|view, _, _, cx| {
+                            view.confirm_clear = true;
+                            cx.notify();
+                        }),
+                    ))
+                };
+        }
+        let content = if snapshot.output_file.is_empty() {
             div()
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
                 .gap_3()
-                .h(px(220.))
-                .text_color(palette.muted)
-                .child(div().text_2xl().child("⌂"))
-                .child("登录后查看夸克网盘文件")
-                .child(
-                    button("drive-login", "扫码登录", palette)
-                        .bg(palette.accent)
-                        .text_color(palette.accent_text)
-                        .on_click(cx.listener(Self::start_login)),
-                )
-        } else if drive.busy {
-            div()
-                .h(px(220.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(palette.muted)
-                .child("正在读取网盘文件…")
-        } else if drive.items.is_empty() {
-            div()
-                .h(px(220.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(palette.muted)
-                .child(if drive.state.is_empty() {
-                    "暂无文件".to_owned()
-                } else {
-                    drive.state.clone()
-                })
+                .h(px(260.))
+                .child(icon("download", p.muted, 42.))
+                .child("暂无下载任务")
+                .child(primary("task-home", "选择文件", p).on_click(cx.listener(Self::show_home)))
         } else {
+            let path = Path::new(&snapshot.output_file);
+            let filename = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .children(drive.items.iter().map(|item| {
+                .gap_3()
+                .py(px(16.))
+                .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_3()
-                        .px(px(12.))
-                        .py(px(10.))
-                        .rounded_md()
-                        .hover(|style| style.bg(palette.surface_alt))
+                        .child(icon("file", p.muted, 24.))
                         .child(
                             div()
-                                .w(px(28.))
-                                .h(px(28.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_md()
-                                .bg(palette.accent_soft)
-                                .text_color(palette.accent)
-                                .child(if item.dir { "□" } else { "▣" }),
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(filename),
                         )
-                        .child(div().flex_1().text_sm().child(item.name.clone()))
+                        .child(div().text_sm().text_color(color).child(if failed {
+                            "下载失败".into()
+                        } else {
+                            snapshot.state.clone()
+                        })),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(7.))
+                        .bg(p.surface_alt)
+                        .rounded_full()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(palette.muted)
-                                .child(if item.dir {
-                                    "文件夹".to_owned()
-                                } else {
-                                    format_bytes(item.size)
-                                }),
-                        )
-                }))
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .p(px(44.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("下载"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.muted)
-                            .child("解析分享链接，或打开你的夸克网盘。"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .p(px(4.))
-                    .w(px(232.))
-                    .rounded_lg()
-                    .bg(palette.surface_alt)
-                    .child(
-                        div()
-                            .id("home-share-tab")
-                            .flex_1()
-                            .px(px(14.))
-                            .py(px(9.))
-                            .rounded_md()
-                            .bg(if share_active {
-                                palette.surface
-                            } else {
-                                palette.surface_alt
-                            })
-                            .text_color(if share_active {
-                                palette.text
-                            } else {
-                                palette.muted
-                            })
-                            .hover(|style| style.bg(palette.surface).cursor_pointer())
-                            .on_click(cx.listener(Self::select_share_tab))
-                            .child("分享链接"),
-                    )
-                    .child(
-                        div()
-                            .id("home-drive-tab")
-                            .flex_1()
-                            .px(px(14.))
-                            .py(px(9.))
-                            .rounded_md()
-                            .bg(if !share_active {
-                                palette.surface
-                            } else {
-                                palette.surface_alt
-                            })
-                            .text_color(if !share_active {
-                                palette.text
-                            } else {
-                                palette.muted
-                            })
-                            .hover(|style| style.bg(palette.surface).cursor_pointer())
-                            .on_click(cx.listener(Self::select_drive_tab))
-                            .child("我的网盘"),
-                    ),
-            )
-            .child(if share_active {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .p(px(24.))
-                    .rounded_lg()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_sm()
-                    .child(field_label("分享链接", palette))
-                    .child(self.url_input.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_xs().text_color(palette.muted).child(format!(
-                                "保存到设置中的下载文件夹 · {} 路并发",
-                                self.settings.threads
-                            )))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        button("home-login", "扫码登录", palette)
-                                            .on_click(cx.listener(Self::start_login)),
-                                    )
-                                    .child(
-                                        button("home-download", "开始下载", palette)
-                                            .bg(palette.accent)
-                                            .text_color(palette.accent_text)
-                                            .on_click(cx.listener(Self::start_download)),
-                                    ),
-                            ),
-                    )
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p(px(24.))
-                    .rounded_lg()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_sm()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("我的网盘"),
-                            )
-                            .child(
-                                button("drive-refresh", "刷新", palette)
-                                    .on_click(cx.listener(Self::refresh_drive)),
-                            ),
-                    )
-                    .child(drive_body)
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .p(px(18.))
-                    .rounded_lg()
-                    .bg(palette.surface_alt)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .w(px(42.))
-                            .h(px(42.))
-                            .rounded_full()
-                            .overflow_hidden()
-                            .child(avatar_image(
-                                normalize_avatar_url(&login.avatar_url).as_deref(),
-                                42.,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .child(account_name.to_owned()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.muted)
-                                    .child(storage.to_owned()),
-                            ),
-                    )
-                    .child(if logged_in {
-                        button("home-drive-open", "查看网盘", palette)
-                            .on_click(cx.listener(Self::select_drive_tab))
-                    } else {
-                        button("home-account-login", "登录", palette)
-                            .bg(palette.accent)
-                            .text_color(palette.accent_text)
-                            .on_click(cx.listener(Self::start_login))
-                    }),
-            )
-    }
-
-    fn render_tasks(
-        &mut self,
-        snapshot: &Snapshot,
-        palette: &Palette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let state_color = if snapshot.state.starts_with("错误") {
-            palette.danger
-        } else if snapshot.state == "已完成" {
-            palette.success
-        } else if snapshot.state == "已暂停" {
-            palette.accent
-        } else {
-            palette.muted
-        };
-        let percent = if snapshot.total == 0 {
-            0.0
-        } else {
-            snapshot.written as f64 * 100.0 / snapshot.total as f64
-        };
-        let progress_width = (percent as f32 * 4.0).min(400.0);
-        let active = matches!(snapshot.state.as_str(), "下载中" | "已暂停" | "准备下载");
-        let output_file = if snapshot.output_file.is_empty() {
-            "尚未开始".to_owned()
-        } else {
-            snapshot.output_file.clone()
-        };
-        let logs = if snapshot.logs.is_empty() {
-            vec!["等待任务日志".to_owned()]
-        } else {
-            snapshot.logs.clone()
-        };
-        let pause_button = if snapshot.state == "已暂停" {
-            button("resume-download", "继续全部", palette)
-                .on_click(cx.listener(Self::resume_download))
-        } else {
-            button("pause-download", "暂停全部", palette)
-                .on_click(cx.listener(Self::pause_download))
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .p(px(44.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("任务"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.muted)
-                            .child("暂停、恢复和查看下载过程。"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(if active {
-                        pause_button
-                    } else {
-                        button("pause-download-disabled", "暂停全部", palette)
-                    })
-                    .child(
-                        button("clear-completed", "清空已完成", palette)
-                            .on_click(cx.listener(Self::clear_completed)),
-                    )
-                    .child(
-                        button("task-history", "下载历史", palette)
-                            .on_click(cx.listener(Self::show_history)),
-                    )
-                    .child(
-                        button("open-download-dir", "打开下载目录", palette)
-                            .on_click(cx.listener(Self::open_download_dir)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .p(px(24.))
-                    .rounded_lg()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_sm()
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(if snapshot.output_file.is_empty() {
-                                        "暂无下载任务"
-                                    } else {
-                                        "当前任务"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(5.))
-                                    .rounded_full()
-                                    .bg(palette.surface_alt)
-                                    .text_xs()
-                                    .text_color(state_color)
-                                    .child(if snapshot.state.is_empty() {
-                                        "等待开始".to_owned()
-                                    } else {
-                                        snapshot.state.clone()
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_xs().text_color(palette.muted).child("保存位置"))
-                            .child(div().text_sm().child(output_file)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_sm()
-                                    .text_color(palette.muted)
-                                    .child(format!("{percent:.1}%"))
-                                    .child(format!(
-                                        "{}/{}",
-                                        format_bytes(snapshot.written),
-                                        format_bytes(snapshot.total)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .h(px(8.))
-                                    .w_full()
-                                    .rounded_full()
-                                    .bg(palette.surface_alt)
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(px(progress_width))
-                                            .rounded_full()
-                                            .bg(palette.accent),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_3()
-                            .child(metric_card(
-                                "已写入",
-                                format_bytes(snapshot.written),
-                                palette,
-                            ))
-                            .child(metric_card(
-                                "文件大小",
-                                format_bytes(snapshot.total),
-                                palette,
-                            ))
-                            .child(metric_card(
-                                "并发分片",
-                                format!("{} 路", snapshot.threads),
-                                palette,
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .child("运行日志"),
-                            )
-                            .child(div().text_xs().text_color(palette.muted).child("实时更新")),
-                    )
-                    .child(
-                        div()
-                            .h(px(176.))
-                            .w_full()
-                            .id("logs-scroll")
-                            .p(px(14.))
-                            .rounded_lg()
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.border)
-                            .overflow_scroll()
-                            .font_family("SF Mono")
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .children(logs.into_iter().map(|line| div().py(px(2.)).child(line))),
-                    ),
-            )
-    }
-
-    fn render_history(&self, history: &[HistoryItem], palette: &Palette) -> gpui::Div {
-        let records = if history.is_empty() {
-            div()
-                .p(px(22.))
-                .rounded_xl()
-                .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border)
-                .text_color(palette.muted)
-                .child("暂无下载记录")
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children(history.iter().map(|item| {
+                                .h_full()
+                                .w(relative(progress))
+                                .rounded_full()
+                                .bg(p.accent),
+                        ),
+                )
+                .child(
                     div()
                         .flex()
-                        .items_center()
                         .justify_between()
-                        .p(px(16.))
-                        .rounded_lg()
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(div().text_sm().child(item.path.clone()))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(if item.status == "已完成" {
-                                    palette.success
-                                } else {
-                                    palette.danger
-                                })
-                                .child(item.status.clone()),
-                        )
-                }))
+                        .text_sm()
+                        .text_color(p.muted)
+                        .child(if snapshot.total == 0 {
+                            if failed {
+                                "文件大小未知"
+                            } else {
+                                "正在确认文件大小"
+                            }
+                            .to_owned()
+                        } else {
+                            format!(
+                                "{} / {}",
+                                format_bytes(snapshot.written),
+                                format_bytes(snapshot.total)
+                            )
+                        })
+                        .child(format!("{:.1}%", progress * 100.)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.muted)
+                        .truncate()
+                        .child(format!("保存到  {}", snapshot.output_dir)),
+                )
+                .when(failed, |el| {
+                    el.child(
+                        div()
+                            .text_sm()
+                            .text_color(p.danger)
+                            .child(snapshot.state.clone()),
+                    )
+                })
         };
         div()
             .flex()
             .flex_col()
             .gap_5()
-            .p(px(44.))
-            .child(
+            .p(px(32.))
+            .child(heading("任务"))
+            .child(commands)
+            .when(self.confirm_clear, |el| {
+                el.child(
+                    div()
+                        .text_color(p.muted)
+                        .text_sm()
+                        .child("清空后，已下载的文件仍会保留在电脑上。"),
+                )
+            })
+            .child(content)
+            .when(!snapshot.logs.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .items_center()
+                                .text_sm()
+                                .child("运行日志")
+                                .child(
+                                    div()
+                                        .text_color(p.muted)
+                                        .text_xs()
+                                        .child(format!("并发数  {}", snapshot.threads)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h(px(176.))
+                                .w_full()
+                                .id("logs-scroll")
+                                .p(px(14.))
+                                .rounded_lg()
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.border)
+                                .overflow_scroll()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .children(
+                                    snapshot
+                                        .logs
+                                        .iter()
+                                        .map(|line| div().py(px(2.)).child(line.clone())),
+                                ),
+                        ),
+                )
+            })
+    }
+
+    fn render_history(&self, history: &[HistoryItem], p: &Palette) -> gpui::Div {
+        let page = div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .p(px(32.))
+            .child(heading("下载记录"));
+        if history.is_empty() {
+            return page.child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("下载记录"),
-                    )
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .h(px(260.))
+                    .child(icon("history", p.muted, 42.))
+                    .child("暂无下载记录")
                     .child(
                         div()
                             .text_sm()
-                            .text_color(palette.muted)
-                            .child("已完成的文件会出现在这里。"),
+                            .text_color(p.muted)
+                            .child("下载完成后，文件会显示在这里。"),
                     ),
-            )
-            .child(records)
+            );
+        }
+        page.child(div().flex().flex_col().children(history.iter().map(|item| {
+            let path = Path::new(&item.path);
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .py(px(14.))
+                .border_b_1()
+                .border_color(p.border)
+                .child(icon("file", p.muted, 20.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_1()
+                        .child(
+                            div().truncate().text_sm().child(
+                                path.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(item.path.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(if item.status == "已完成" {
+                            p.success
+                        } else {
+                            p.danger
+                        })
+                        .child(item.status.clone()),
+                )
+        })))
     }
 
     fn render_settings(&mut self, palette: &Palette, cx: &mut Context<Self>) -> gpui::Div {
@@ -2066,39 +1478,14 @@ impl DownloaderView {
                 .gap_2()
                 .children(THREAD_CHOICES.iter().map(|value| {
                     let selected = *value == self.settings.threads;
-                    let mut choice = div()
-                        .id(("thread-choice", *value))
-                        .px(px(14.))
-                        .py(px(9.))
-                        .rounded_md()
-                        .border_1()
-                        .border_color(if selected {
-                            palette.accent
-                        } else {
-                            palette.border
+                    let value = *value;
+                    let choice = control(("thread-choice", value), palette)
+                        .when(selected, |el| {
+                            el.bg(palette.accent_soft).text_color(palette.accent)
                         })
-                        .bg(if selected {
-                            palette.accent
-                        } else {
-                            palette.surface_alt
-                        })
-                        .text_color(if selected {
-                            palette.accent_text
-                        } else {
-                            palette.text
-                        })
-                        .hover(|style| style.bg(palette.accent).cursor_pointer());
-                    choice = match value {
-                        1 => choice.on_click(cx.listener(Self::thread_1)),
-                        2 => choice.on_click(cx.listener(Self::thread_2)),
-                        4 => choice.on_click(cx.listener(Self::thread_4)),
-                        8 => choice.on_click(cx.listener(Self::thread_8)),
-                        16 => choice.on_click(cx.listener(Self::thread_16)),
-                        32 => choice.on_click(cx.listener(Self::thread_32)),
-                        64 => choice.on_click(cx.listener(Self::thread_64)),
-                        128 => choice.on_click(cx.listener(Self::thread_128)),
-                        _ => choice.on_click(cx.listener(Self::thread_256)),
-                    };
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.select_threads(value, cx)),
+                        );
                     choice.child(value.to_string())
                 }))
         } else {
@@ -2108,7 +1495,7 @@ impl DownloaderView {
             .flex()
             .flex_col()
             .gap_5()
-            .p(px(44.))
+            .p(px(32.))
             .child(
                 div()
                     .flex()
@@ -2163,6 +1550,8 @@ impl DownloaderView {
                                 .rounded_md()
                                 .bg(palette.surface_alt)
                                 .text_sm()
+                                .min_w(px(0.))
+                                .truncate()
                                 .child(self.output_dir.clone()),
                         )
                         .child(
@@ -2174,8 +1563,7 @@ impl DownloaderView {
             .child(
                 settings_section("并发数", palette)
                     .child(
-                        div()
-                            .id("thread-select")
+                        control("thread-select", palette)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -2183,10 +1571,9 @@ impl DownloaderView {
                             .py(px(10.))
                             .rounded_md()
                             .bg(palette.surface_alt)
-                            .hover(|style| style.bg(palette.border).cursor_pointer())
                             .on_click(cx.listener(Self::toggle_thread_menu))
                             .child(format!("{} 路", self.settings.threads))
-                            .child("⌄"),
+                            .child(icon("menu", palette.muted, 16.)),
                     )
                     .child(thread_choices),
             )
@@ -2218,251 +1605,78 @@ fn theme_choice(
         ThemeChoice::Light => "theme-light",
         ThemeChoice::System => "theme-system",
     };
-    div()
-        .id(id)
+    button(id, value.label(), palette)
         .flex_1()
-        .px(px(14.))
-        .py(px(11.))
-        .rounded_md()
-        .border_1()
-        .border_color(if value == selected {
-            palette.accent
-        } else {
-            palette.border
+        .when(value == selected, |el| {
+            el.bg(palette.accent_soft)
+                .text_color(palette.accent)
+                .border_color(palette.accent)
         })
-        .bg(if value == selected {
-            palette.accent
-        } else {
-            palette.surface_alt
-        })
-        .text_color(if value == selected {
-            palette.accent_text
-        } else {
-            palette.text
-        })
-        .hover(|style| style.bg(palette.accent).cursor_pointer())
         .on_click(listener)
-        .child(value.label())
 }
 
 fn render_user_menu(
-    account_name: &str,
-    palette: &Palette,
-    cx: &mut Context<DownloaderView>,
-) -> gpui::Div {
-    div()
-        .absolute()
-        .size_full()
-        .flex()
-        .flex_col()
-        .justify_end()
-        .child(
-            div().w(px(292.)).p(px(16.)).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p(px(10.))
-                    .rounded_xl()
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_xl()
-                    .child(
-                        div()
-                            .px(px(12.))
-                            .py(px(8.))
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(account_name.to_owned()),
-                    )
-                    .child(div().h(px(1.)).w_full().bg(palette.border))
-                    .child(
-                        div()
-                            .id("menu-settings")
-                            .px(px(12.))
-                            .py(px(10.))
-                            .rounded_lg()
-                            .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
-                            .on_click(cx.listener(DownloaderView::open_settings))
-                            .child("设置"),
-                    )
-                    .child(
-                        div()
-                            .id("menu-logout")
-                            .px(px(12.))
-                            .py(px(10.))
-                            .rounded_lg()
-                            .text_color(palette.danger)
-                            .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
-                            .on_click(cx.listener(DownloaderView::logout))
-                            .child("退出登录"),
-                    ),
-            ),
-        )
-        .child(div().h(px(82.)).w(px(292.)))
-}
-
-fn render_login_modal(
     login: &LoginSnapshot,
-    palette: &Palette,
+    p: &Palette,
     cx: &mut Context<DownloaderView>,
 ) -> gpui::Div {
-    let qr_visual = if login.qr_size > 0 && !login.qr_modules.is_empty() {
-        render_qr_code(&login.qr_modules, login.qr_size)
-    } else {
-        div()
-            .size(px(300.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_sm()
-            .text_color(palette.muted)
-            .child("正在准备二维码…")
-    };
-    let state_color = if login.success {
-        rgb(0x4bbf8b)
-    } else if login.state.contains("失败") || login.state.contains("失效") {
-        palette.danger
-    } else {
-        palette.text
-    };
     div()
         .absolute()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgba(0x00000066))
+        .left(px(12.))
+        .bottom(px(104.))
+        .w(px(216.))
         .child(
             div()
-                .w(px(520.))
-                .p(px(28.))
+                .id("user-menu")
+                .occlude()
+                .w_full()
                 .flex()
                 .flex_col()
-                .gap_5()
-                .rounded_xl()
-                .bg(palette.surface)
+                .gap_1()
+                .p(px(8.))
+                .rounded_lg()
+                .bg(p.surface)
                 .border_1()
-                .border_color(palette.border)
+                .border_color(p.border)
+                .shadow_lg()
+                .on_mouse_down_out(cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                    let on_card = event.position.x >= px(12.)
+                        && event.position.x <= px(228.)
+                        && event.position.y >= window.viewport_size().height - px(96.);
+                    if !on_card {
+                        view.user_menu_open = false;
+                        cx.notify();
+                    }
+                }))
                 .child(
                     div()
-                        .flex()
-                        .justify_between()
-                        .items_start()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child("扫码登录夸克"),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(palette.muted)
-                                        .child("使用夸克 App 扫描二维码"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("close-login")
-                                .w(px(28.))
-                                .h(px(28.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .text_lg()
-                                .text_color(palette.muted)
-                                .hover(|style| style.bg(palette.surface_alt).cursor_pointer())
-                                .on_click(cx.listener(DownloaderView::close_login))
-                                .child("×"),
-                        ),
+                        .p(px(12.))
+                        .text_sm()
+                        .truncate()
+                        .child(login.name().to_owned()),
                 )
+                .child(div().h(px(1.)).w_full().bg(p.border))
                 .child(
-                    div()
-                        .h(px(350.))
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p(px(22.))
-                        .rounded_xl()
-                        .bg(palette.surface_alt)
-                        .child(
-                            div()
-                                .p(px(24.))
-                                .rounded_xl()
-                                .bg(rgb(0xffffff))
-                                .shadow_md()
-                                .child(qr_visual),
-                        ),
+                    control("menu-settings", p)
+                        .child("设置")
+                        .on_click(cx.listener(DownloaderView::open_settings)),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_sm().text_color(state_color).child(
-                            if login.state.is_empty() {
-                                "等待扫码…".to_owned()
-                            } else {
-                                login.state.clone()
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.muted)
-                                .child("有效期约 5 分钟"),
-                        ),
-                ),
+                .when(login.cookie.is_some(), |menu| {
+                    menu.child(
+                        control("menu-logout", p)
+                            .text_color(p.danger)
+                            .child("退出登录")
+                            .on_click(cx.listener(DownloaderView::logout)),
+                    )
+                }),
         )
-}
-
-fn render_qr_code(modules: &[bool], width: usize) -> gpui::Div {
-    const QUIET_ZONE: usize = 4;
-    const MODULE_SIZE: f32 = 5.0;
-    let dark_color = rgb(0x161616);
-    let light_color = rgb(0xffffff);
-
-    let side = width + QUIET_ZONE * 2;
-    let canvas_size = side as f32 * MODULE_SIZE;
-    let mut rows = Vec::with_capacity(side);
-    for y in 0..side {
-        let mut row = div().flex().h(px(MODULE_SIZE));
-        for x in 0..side {
-            let dark = x >= QUIET_ZONE
-                && x < QUIET_ZONE + width
-                && y >= QUIET_ZONE
-                && y < QUIET_ZONE + width
-                && modules[(y - QUIET_ZONE) * width + (x - QUIET_ZONE)];
-            row = row.child(div().w(px(MODULE_SIZE)).h(px(MODULE_SIZE)).bg(if dark {
-                dark_color
-            } else {
-                light_color
-            }));
-        }
-        rows.push(row);
-    }
-    div()
-        .size(px(canvas_size))
-        .flex()
-        .flex_col()
-        .bg(light_color)
-        .children(rows)
 }
 
 fn field_label(title: &str, palette: &Palette) -> impl IntoElement {
     div()
-        .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(palette.muted)
+        .text_sm()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(palette.text)
         .child(title.to_owned())
 }
 
@@ -2477,71 +1691,28 @@ fn app_icon() -> Arc<Image> {
     .clone()
 }
 
-fn normalize_avatar_url(value: &str) -> Option<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        None
-    } else if value.starts_with("//") {
-        Some(format!("https:{value}"))
-    } else if let Some(value) = value.strip_prefix("http://") {
-        Some(format!("https://{value}"))
-    } else {
-        Some(value.to_owned())
+enum DownloadSource {
+    Direct(String),
+    Cloud(Source, File),
+}
+
+impl DownloadSource {
+    async fn resolve(self, cookie: Option<&str>) -> AnyResult<String> {
+        match self {
+            Self::Direct(url) => Ok(url),
+            Self::Cloud(source, file) => Cloud::new(cookie)?.download_url(&source, &file).await,
+        }
     }
-}
-
-fn avatar_image(source: Option<&str>, size: f32) -> impl IntoElement {
-    let mut image = match source {
-        Some(source) => img(source.to_owned()),
-        None => img(app_icon()),
-    };
-    image = image.with_loading(move || img(app_icon()).size(px(size)).into_any_element());
-    image = image.with_fallback(move || img(app_icon()).size(px(size)).into_any_element());
-    image.size(px(size))
-}
-
-fn button(id: &'static str, label: &str, palette: &Palette) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .px(px(16.))
-        .py(px(11.))
-        .rounded_md()
-        .bg(palette.surface_alt)
-        .text_color(palette.text)
-        .text_sm()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .border_1()
-        .border_color(palette.border)
-        .shadow_sm()
-        .hover(|style| style.bg(palette.accent).cursor_pointer())
-        .child(label.to_owned())
-}
-
-fn metric_card(title: &str, value: String, palette: &Palette) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .flex_1()
-        .p(px(12.))
-        .rounded_md()
-        .bg(palette.surface_alt)
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.muted)
-                .child(title.to_owned()),
-        )
-        .child(div().text_sm().child(value))
 }
 
 fn spawn_download(
     snapshot: Arc<Mutex<Snapshot>>,
     history: Arc<Mutex<Vec<HistoryItem>>>,
     pause_flag: Arc<AtomicBool>,
-    url: String,
+    source: DownloadSource,
     output: PathBuf,
     threads: usize,
+    cookie: Option<Arc<str>>,
 ) {
     thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().expect("创建 Tokio runtime 失败");
@@ -2555,10 +1726,18 @@ fn spawn_download(
                     return;
                 }
             };
-            let cookie = load_cookie(&default_cookie_path())
-                .ok()
-                .flatten()
-                .or_else(|| std::env::var("FEIWU_COOKIE").ok());
+            let url = match source.resolve(cookie.as_deref()).await {
+                Ok(url) => url,
+                Err(error) => {
+                    let mut snapshot = snapshot.lock().unwrap();
+                    snapshot.state = format!("错误：{error}");
+                    snapshot.logs.push(format!("下载失败：{error}"));
+                    return;
+                }
+            };
+            let cookie = cookie
+                .filter(|_| url::Url::parse(&url).is_ok_and(|url| cloud::is_quark(&url)))
+                .map(|s| s.to_string());
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let state_for_events = Arc::clone(&snapshot);
             let history_for_events = Arc::clone(&history);
@@ -2589,6 +1768,8 @@ fn spawn_download(
                         }
                         DownloadEvent::Finished(result) => {
                             snapshot.output_file = result.output.display().to_string();
+                            snapshot.total = result.total;
+                            snapshot.written = result.total;
                             snapshot.state = "已完成".into();
                             snapshot
                                 .logs
@@ -2618,222 +1799,11 @@ fn spawn_download(
                     sender,
                 )
                 .await;
+            task.await.ok();
             if let Err(error) = result {
                 let mut snapshot = snapshot.lock().unwrap();
                 snapshot.state = format!("错误：{error}");
                 snapshot.logs.push(format!("下载失败：{error}"));
-            }
-            task.await.ok();
-        });
-    });
-}
-
-fn spawn_qr_login(state: Arc<Mutex<LoginSnapshot>>, drive: Arc<Mutex<DriveSnapshot>>) {
-    thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().expect("创建 Tokio runtime 失败");
-        runtime.block_on(async move {
-            let mut login = match QrLogin::start().await {
-                Ok(login) => login,
-                Err(error) => {
-                    let mut state = state.lock().unwrap();
-                    state.busy = false;
-                    state.state = format!("获取二维码失败：{error}");
-                    return;
-                }
-            };
-            let (qr_modules, qr_size) = match build_qr_modules(login.scan_url()) {
-                Ok(matrix) => matrix,
-                Err(error) => {
-                    let mut state = state.lock().unwrap();
-                    state.busy = false;
-                    state.state = format!("生成二维码失败：{error}");
-                    return;
-                }
-            };
-            {
-                let mut state = state.lock().unwrap();
-                state.qr_modules = qr_modules;
-                state.qr_size = qr_size;
-                state.scan_url = login.scan_url().to_owned();
-                state.state = "请使用夸克手机客户端扫码".into();
-            }
-            loop {
-                QrLogin::wait_poll_interval().await;
-                let poll = match login.poll().await {
-                    Ok(poll) => poll,
-                    Err(error) => {
-                        let mut state = state.lock().unwrap();
-                        state.busy = false;
-                        state.state = format!("轮询登录状态失败：{error}");
-                        break;
-                    }
-                };
-                match poll.state {
-                    QrState::Waiting => state.lock().unwrap().state = "等待扫码…".into(),
-                    QrState::Scanned => {
-                        state.lock().unwrap().state = "已扫描，请在手机上确认登录…".into()
-                    }
-                    QrState::GotTicket => {
-                        let Some(ticket) = poll.ticket else {
-                            let mut state = state.lock().unwrap();
-                            state.busy = false;
-                            state.state = "登录失败：服务端没有返回票据".into();
-                            break;
-                        };
-                        state.lock().unwrap().state = "正在换取登录 Cookie…".into();
-                        match login.exchange_cookie_with_info(&ticket).await {
-                            Ok((cookie, account)) => {
-                                if let Err(error) = save_cookie(&default_cookie_path(), &cookie) {
-                                    let mut state = state.lock().unwrap();
-                                    state.busy = false;
-                                    state.state = format!("保存 Cookie 失败：{error}");
-                                    break;
-                                }
-                                let capacity = fetch_capacity(&cookie).await.ok();
-                                let mut state = state.lock().unwrap();
-                                apply_account(&mut state, account, capacity);
-                                save_account_profile(&state);
-                                state.busy = false;
-                                state.success = true;
-                                state.state = "登录成功".into();
-                                spawn_drive_refresh(Arc::clone(&drive), cookie);
-                                break;
-                            }
-                            Err(error) => {
-                                let mut state = state.lock().unwrap();
-                                state.busy = false;
-                                state.state = format!("换取 Cookie 失败：{error}");
-                                break;
-                            }
-                        }
-                    }
-                    QrState::Invalid => {
-                        let mut state = state.lock().unwrap();
-                        state.busy = false;
-                        state.state = "二维码已失效，请重新扫码".into();
-                        break;
-                    }
-                    QrState::Expired => {
-                        let mut state = state.lock().unwrap();
-                        state.busy = false;
-                        state.state = "二维码已过期，请重新扫码".into();
-                        break;
-                    }
-                    QrState::Timeout => {
-                        let mut state = state.lock().unwrap();
-                        state.busy = false;
-                        state.state = "扫码登录超时，请重新扫码".into();
-                        break;
-                    }
-                }
-            }
-        });
-    });
-}
-
-fn build_qr_modules(scan_url: &str) -> AnyResult<(Vec<bool>, usize)> {
-    let code = QrCode::new(scan_url.as_bytes()).context("生成二维码矩阵失败")?;
-    let width = code.width();
-    let modules = code
-        .to_colors()
-        .into_iter()
-        .map(|color| color == QrColor::Dark)
-        .collect();
-    Ok((modules, width))
-}
-
-fn spawn_capacity_refresh(state: Arc<Mutex<LoginSnapshot>>) {
-    thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().expect("创建 Tokio runtime 失败");
-        runtime.block_on(async move {
-            let cookie = load_cookie(&default_cookie_path())
-                .ok()
-                .flatten()
-                .or_else(|| std::env::var("FEIWU_COOKIE").ok());
-            let Some(cookie) = cookie else {
-                return;
-            };
-            let account = fetch_account_info(&cookie).await.ok();
-            let capacity = fetch_capacity(&cookie).await.ok();
-            let mut state = state.lock().unwrap();
-            if let Some(account) = account {
-                apply_account(&mut state, account, capacity);
-                save_account_profile(&state);
-            } else if let Some((total, used)) = capacity {
-                state.total_capacity = Some(total);
-                state.used = Some(used);
-            }
-            state.success = true;
-        });
-    });
-}
-
-fn spawn_drive_refresh(state: Arc<Mutex<DriveSnapshot>>, cookie: String) {
-    {
-        let mut drive = state.lock().unwrap();
-        drive.busy = true;
-        drive.state = "正在读取网盘文件…".into();
-    }
-    thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().expect("创建 Tokio runtime 失败");
-        runtime.block_on(async move {
-            let result = async {
-                let client = reqwest::Client::builder()
-                    .user_agent("feiwu-rust/0.2")
-                    .build()?;
-                let response = client
-                    .get("https://drive-pc.quark.cn/1/clouddrive/file/sort?pr=ucpro&fr=pc&uc_param_str=&pdir_fid=0&_page=1&_size=50&_fetch_total=1&_fetch_sub_dirs=0&_sort=file_type:asc,updated_at:desc&_fetch_full_path=0&fetch_all_file=1&fetch_risk_file_name=1")
-                    .header(reqwest::header::COOKIE, cookie)
-                    .header(reqwest::header::REFERER, "https://pan.quark.cn/")
-                    .header(reqwest::header::ORIGIN, "https://pan.quark.cn")
-                    .send()
-                    .await?;
-                let body = response.bytes().await?;
-                let value: serde_json::Value = serde_json::from_slice(&body)?;
-                let data = value.get("data").unwrap_or(&value);
-                let list = data
-                    .get("list")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let items = list
-                    .into_iter()
-                    .filter_map(|item| {
-                        let name = item
-                            .get("file_name")
-                            .or_else(|| item.get("name"))
-                            .and_then(serde_json::Value::as_str)?
-                            .to_owned();
-                        let dir = item
-                            .get("dir")
-                            .and_then(serde_json::Value::as_bool)
-                            .or_else(|| item.get("file_type").and_then(serde_json::Value::as_i64).map(|value| value == 0))
-                            .unwrap_or(false);
-                        let size = item
-                            .get("size")
-                            .and_then(|value| value.as_u64().or_else(|| value.as_str().and_then(|value| value.parse().ok())))
-                            .unwrap_or(0);
-                        Some(DriveItem { name, size, dir })
-                    })
-                    .collect::<Vec<_>>();
-                Ok::<Vec<DriveItem>, anyhow::Error>(items)
-            }
-            .await;
-            let mut drive = state.lock().unwrap();
-            drive.busy = false;
-            match result {
-                Ok(items) => {
-                    drive.items = items;
-                    drive.state = if drive.items.is_empty() {
-                        "网盘根目录为空".into()
-                    } else {
-                        String::new()
-                    };
-                }
-                Err(error) => {
-                    drive.items.clear();
-                    drive.state = format!("读取网盘失败：{error}");
-                }
             }
         });
     });
@@ -2848,26 +1818,17 @@ fn open_path(path: &Path) {
     let _ = Command::new("xdg-open").arg(path).spawn();
 }
 
-fn apply_account(state: &mut LoginSnapshot, account: AccountInfo, capacity: Option<(u64, u64)>) {
-    state.account_name = account.nickname;
-    state.avatar_url = account.avatar_url;
-    if let Some((total, used)) = capacity {
-        state.total_capacity = Some(total);
-        state.used = Some(used);
-    }
-}
-
 fn account_profile_path() -> PathBuf {
     config_dir().join("account.json")
 }
 
-fn save_account_profile(state: &LoginSnapshot) {
+fn save_account_profile(state: &AccountInfo) {
     let path = account_profile_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let value = serde_json::json!({
-        "nickname": state.account_name,
+        "nickname": state.nickname,
         "avatar_url": state.avatar_url,
     });
     if let Ok(contents) = serde_json::to_vec(&value) {
@@ -2876,6 +1837,11 @@ fn save_account_profile(state: &LoginSnapshot) {
 }
 
 fn load_account_profile() -> Option<AccountInfo> {
+    if fs::metadata(default_cookie_path()).ok()?.modified().ok()?
+        > fs::metadata(account_profile_path()).ok()?.modified().ok()?
+    {
+        return None;
+    }
     let contents = fs::read(account_profile_path()).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&contents).ok()?;
     Some(AccountInfo {
@@ -2961,13 +1927,11 @@ fn filename_from_url(value: &str) -> String {
         .unwrap_or_else(|| "夸克下载文件".to_owned());
     let mut name = candidate.replace('%', "_");
     name = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-    if name.to_ascii_lowercase().ends_with(".bin") {
-        name.truncate(name.len().saturating_sub(4));
-        if name.is_empty() {
-            name = "夸克下载文件".into();
-        }
-    }
-    if name == "download" || name == "file" || name.len() > 180 {
+    if name == "download"
+        || name == "file"
+        || name.len() > 180
+        || name.trim_matches(['.', ' ']).is_empty()
+    {
         "夸克下载文件".into()
     } else {
         name
@@ -2989,40 +1953,15 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn system_is_dark() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        return std::process::Command::new("defaults")
-            .args(["read", "-g", "AppleInterfaceStyle"])
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim() == "Dark")
-            .unwrap_or(false);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        return std::env::var("FEIWU_THEME")
-            .map(|value| value.eq_ignore_ascii_case("dark"))
-            .unwrap_or(false);
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        std::env::var("GTK_THEME")
-            .map(|value| value.to_ascii_lowercase().contains("dark"))
-            .unwrap_or(false)
-    }
-}
-
 /// 启动 GPUI 窗口。第二个参数表示默认下载文件夹。
 pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
     let initial_url = url.unwrap_or_default();
     let default_dir = output_dir.unwrap_or_else(default_download_dir);
     let settings = SettingsState::load(default_dir, threads);
-    let logged_in = load_cookie(&default_cookie_path())
-        .ok()
-        .flatten()
-        .or_else(|| std::env::var("FEIWU_COOKIE").ok())
-        .is_some();
-    let initial_output_file = if initial_url.is_empty() {
+    let is_share = url::Url::parse(&initial_url)
+        .is_ok_and(|url| url.host_str() == Some("pan.quark.cn") && url.path().starts_with("/s/"));
+    let auto_download = !initial_url.is_empty() && !is_share;
+    let initial_output_file = if !auto_download {
         String::new()
     } else {
         settings
@@ -3036,8 +1975,7 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
         output_dir: settings.output_dir.display().to_string(),
         output_file: initial_output_file,
         threads: settings.threads,
-        logged_in,
-        state: if initial_url.is_empty() {
+        state: if !auto_download {
             String::new()
         } else {
             "准备下载".into()
@@ -3045,30 +1983,18 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
         ..Snapshot::default()
     };
     let shared = Arc::new(Mutex::new(initial.clone()));
-    let login_shared = Arc::new(Mutex::new(LoginSnapshot::default()));
-    if logged_in {
-        if let Some(account) = load_account_profile() {
-            let mut login = login_shared.lock().unwrap();
-            login.account_name = account.nickname;
-            login.avatar_url = account.avatar_url;
-            login.success = true;
-        }
-        spawn_capacity_refresh(Arc::clone(&login_shared));
-    }
+    let login_shared = LoginSnapshot::restore();
     let history = Arc::new(Mutex::new(load_history()));
     let pause_flag = Arc::new(AtomicBool::new(false));
-    let drive = Arc::new(Mutex::new(DriveSnapshot::default()));
-    if let Some(cookie) = load_cookie(&default_cookie_path()).ok().flatten() {
-        spawn_drive_refresh(Arc::clone(&drive), cookie);
-    }
-    if !initial_url.is_empty() {
+    if auto_download {
         spawn_download(
             Arc::clone(&shared),
             Arc::clone(&history),
             Arc::clone(&pause_flag),
-            initial_url,
+            DownloadSource::Direct(initial_url),
             settings.output_dir.join(filename_from_url(&initial.url)),
             settings.threads,
+            login_shared.lock().unwrap().cookie.clone(),
         );
     }
 
@@ -3097,28 +2023,36 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
             let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
             cx.open_window(
                 WindowOptions {
+                    window_min_size: Some(size(px(860.), px(580.))),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                move |_, cx| {
+                move |window, cx| {
                     let url_input = cx.new(|cx| {
                         TextInput::new(
                             initial.url.clone(),
                             "粘贴夸克分享链接或文件直链",
-                            cx.focus_handle(),
+                            cx.focus_handle().tab_stop(true),
                         )
                     });
+                    let code_input = cx
+                        .new(|cx| TextInput::new("", "如有请填", cx.focus_handle().tab_stop(true)));
                     let view = cx.new(|_| {
                         DownloaderView::new(
                             Arc::clone(&shared),
                             Arc::clone(&login_shared),
                             Arc::clone(&history),
-                            Arc::clone(&drive),
+                            code_input,
                             Arc::clone(&pause_flag),
                             settings.clone(),
                             url_input,
                         )
                     });
+                    if is_share {
+                        view.update(cx, |view, cx| view.parse_share(window, cx));
+                    } else if auto_download {
+                        view.update(cx, |view, _| view.page = Page::Tasks);
+                    }
                     let weak = view.downgrade();
                     cx.spawn(async move |cx| {
                         loop {
