@@ -3,9 +3,9 @@
 //! 该模块只负责登录会话和 Cookie 获取。下载器通过 `DownloadConfig.cookie`
 //! 消费登录结果，GUI 与命令行都可以复用同一套协议。
 
-use anyhow::{anyhow, Context, Result};
-use qrcode::{render::unicode, QrCode};
-use reqwest::{header, Client, StatusCode};
+use anyhow::{Context, Result, anyhow};
+use qrcode::{QrCode, render::unicode};
+use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -195,6 +195,8 @@ impl QrLogin {
             nickname: value_string(&envelope, "nickname").unwrap_or_default(),
             avatar_url: value_string(&envelope, "avatarUri")
                 .or_else(|| value_string(&envelope, "avatar_url"))
+                .or_else(|| value_string(&envelope, "avatarUrl"))
+                .or_else(|| value_string(&envelope, "avatar"))
                 .unwrap_or_default(),
         };
         let followups = [
