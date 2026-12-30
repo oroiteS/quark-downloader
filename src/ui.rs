@@ -333,6 +333,7 @@ impl Render for DownloaderView {
                     .flex_1()
                     .p(px(28.))
                     .gap_4()
+                    .id("main-scroll")
                     .overflow_scroll()
                     .child(
                         div()
