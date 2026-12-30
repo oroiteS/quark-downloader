@@ -8,7 +8,7 @@
 
 Rust 项目禁止在本地编译，核心测试和三平台桌面打包统一由 `.github/workflows/rust-release.yml` 执行。Actions 会同时生成 macOS DMG、Windows EXE 与 portable.zip、Linux AppImage、Linux tar.gz，以及 Linux、macOS、Windows 命令行压缩包。
 
-推送 `refactor/rust-gpui` 后，Actions 会上传 Linux 压缩包、macOS `feiwu-macos.dmg` 和 Windows `feiwu-windows-x86_64.zip`。打 tag `v*` 时同一工作流也会运行，便于后续接入正式 Release。
+推送 `refactor/rust-gpui` 后，Actions 会上传 `feiwu-macos`、`feiwu-windows-x86_64`、`feiwu-linux-x86_64` 三个 GUI 产物，以及 `feiwu-cli-macos`、`feiwu-cli-windows-x86_64`、`feiwu-cli-linux-x86_64` 三个命令行产物。GUI 产物分别包含 DMG、EXE 与 portable.zip、AppImage 与 tar.gz。打 tag `v*` 时同一工作流也会运行，便于后续接入正式 Release。
 
 夸克网盘下载器（Go 实现），基于 [gezi-quark-downloader](https://github.com/huaotem-bot/gezi-quark-downloader) 二次开发。仅支持登录后下载分享链接的文件，不支持下载网盘内文件与获取直链。
 
