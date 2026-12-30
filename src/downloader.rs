@@ -273,14 +273,16 @@ impl Downloader {
                     total: segments.last().map(|s| s.end + 1).unwrap_or(0),
                     state: "running".into(),
                 });
-                let mut save_clock = last_save.lock().unwrap();
-                if save_clock.elapsed() >= Duration::from_secs(1) {
-                    let snapshot = QMeta {
-                        total: segments.last().map(|s| s.end + 1).unwrap_or(0),
-                        written: ledger.lock().unwrap().clone(),
-                    };
-                    qmeta::save(meta_path, &snapshot, segments)?;
-                    *save_clock = Instant::now();
+                {
+                    let mut save_clock = last_save.lock().unwrap();
+                    if save_clock.elapsed() >= Duration::from_secs(1) {
+                        let snapshot = QMeta {
+                            total: segments.last().map(|s| s.end + 1).unwrap_or(0),
+                            written: ledger.lock().unwrap().clone(),
+                        };
+                        qmeta::save(meta_path, &snapshot, segments)?;
+                        *save_clock = Instant::now();
+                    }
                 }
                 wait_if_paused(pause, events, ledger, segments).await;
             }
