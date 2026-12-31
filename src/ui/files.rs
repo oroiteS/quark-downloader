@@ -32,7 +32,7 @@ impl Browser {
         })
     }
 
-    fn load(mut self, cookie: Option<Arc<str>>) -> Arc<Mutex<Self>> {
+    fn load(mut self, session: Option<Arc<Session>>) -> Arc<Mutex<Self>> {
         self.busy = true;
         let directory = self
             .path
@@ -46,7 +46,7 @@ impl Browser {
         let result = Arc::downgrade(&shared);
         thread::spawn(move || {
             let response = tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let cloud = Cloud::new(cookie.as_deref())?;
+                let cloud = Cloud::new(session)?;
                 let source = match source {
                     Some(source) => source,
                     None => {
@@ -107,13 +107,13 @@ impl DownloaderView {
     }
 
     pub(super) fn load_drive(&mut self) {
-        let cookie = self.login.lock().unwrap().cookie.clone();
-        if cookie.is_some() {
+        let session = self.login.lock().unwrap().session.clone();
+        if session.is_some() {
             self.drive = Browser {
                 source: Some(Source::Drive),
                 ..Default::default()
             }
-            .load(cookie);
+            .load(session);
         }
     }
 
@@ -122,7 +122,7 @@ impl DownloaderView {
         change: impl FnOnce(&mut Vec<(String, String)>),
         cx: &mut Context<Self>,
     ) {
-        let cookie = self.login.lock().unwrap().cookie.clone();
+        let session = self.login.lock().unwrap().session.clone();
         let mut next = {
             let current = self.browser().lock().unwrap();
             Browser {
@@ -133,7 +133,7 @@ impl DownloaderView {
             }
         };
         change(&mut next.path);
-        let next = next.load(cookie);
+        let next = next.load(session);
         match self.home_tab {
             HomeTab::Share => self.share = next,
             HomeTab::Drive => self.drive = next,
@@ -172,12 +172,12 @@ impl DownloaderView {
                 ..Default::default()
             }));
         } else {
-            let cookie = self.login.lock().unwrap().cookie.clone();
+            let session = self.login.lock().unwrap().session.clone();
             self.share = Browser {
                 input: Some((text, code)),
                 ..Default::default()
             }
-            .load(cookie);
+            .load(session);
         }
         cx.notify();
     }
@@ -284,7 +284,7 @@ impl DownloaderView {
             name_order: browser.name_order,
             output_dir: self.settings.output_dir.clone(),
             limits: self.settings.limits,
-            cookie: login.cookie.clone(),
+            session: login.session.clone(),
         };
         drop(browser);
         drop(login);
@@ -384,7 +384,7 @@ impl DownloaderView {
                 });
             view = view.child(inputs);
         }
-        let signed_out = !share && login.cookie.is_none();
+        let signed_out = !share && login.session.is_none();
         let title = browser
             .path
             .last()

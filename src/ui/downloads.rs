@@ -2,7 +2,7 @@
 
 use super::*;
 use feiwu::{
-    DownloadConfig, Downloader, batch,
+    Downloader, batch,
     queue::{Job, run_queue},
 };
 
@@ -12,7 +12,7 @@ pub(super) struct DownloadBatch {
     pub name_order: NameOrder,
     pub output_dir: PathBuf,
     pub limits: Limits,
-    pub cookie: Option<Arc<str>>,
+    pub session: Option<Arc<Session>>,
 }
 
 impl DownloadBatch {
@@ -41,10 +41,10 @@ impl DownloadBatch {
             entries,
             name_order,
             output_dir,
-            cookie,
+            session,
             ..
         } = self;
-        let cloud = Cloud::new(cookie.as_deref())?;
+        let cloud = Cloud::new(session)?;
         let downloader = Downloader::new()?;
         let plan = batch::plan(&output_dir, entries, async |id: String| {
             let mut children = cloud.list_all(&source, &id).await?;
@@ -57,27 +57,8 @@ impl DownloadBatch {
             plan,
             snapshot,
             async |job: Job| {
-                // 取得任务名额后再解析临时地址，避免排队时过期。
-                if job.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(feiwu::Cancelled.into());
-                }
-                let url = cloud.download_url(&source, &job.item.file).await?;
-                let cookie = cookie
-                    .as_deref()
-                    .filter(|_| url::Url::parse(&url).is_ok_and(|url| cloud::is_quark(&url)))
-                    .map(str::to_owned);
                 downloader
-                    .run(
-                        DownloadConfig {
-                            url,
-                            output: job.item.output,
-                            threads: job.connections,
-                            cookie,
-                            pause: Some(job.pause),
-                            cancel: Some(job.cancel),
-                        },
-                        job.events,
-                    )
+                    .run_resolving(job, async |file: &File| cloud.resolve(&source, file).await)
                     .await
             },
             |result| {

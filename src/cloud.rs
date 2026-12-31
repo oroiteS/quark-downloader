@@ -1,10 +1,10 @@
 //! 桌面端文件浏览。分享、个人网盘和单文件直链共用同一套列表与下载入口。
 
-use crate::qrlogin::USER_AGENT;
-use anyhow::{Context, Result, bail, ensure};
+use crate::session::{self, Session};
+use anyhow::{Context, Result, ensure};
 use reqwest::{Client, RequestBuilder, header};
 use serde_json::{Value, json};
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::Arc};
 use url::Url;
 
 const API: &str = "https://drive-pc.quark.cn/1/clouddrive";
@@ -13,7 +13,11 @@ pub const PAGE_SIZE: usize = 50;
 #[derive(Clone)]
 pub enum Source {
     Drive,
-    Share { id: String, token: String },
+    Share {
+        id: String,
+        token: String,
+        passcode: String,
+    },
     Direct(String),
 }
 
@@ -24,6 +28,7 @@ pub struct File {
     pub size: Option<u64>,
     pub dir: bool,
     token: String,
+    parent: String,
 }
 
 impl File {
@@ -33,6 +38,7 @@ impl File {
             id: String::new(),
             size: None,
             dir: false,
+            parent: String::new(),
             token: String::new(),
         }
     }
@@ -56,6 +62,7 @@ impl File {
                 .get("dir")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| value["file_type"].as_i64() == Some(0)),
+            parent: String::new(),
             token: value["share_fid_token"].as_str().unwrap_or_default().into(),
         })
     }
@@ -104,9 +111,9 @@ fn parse_link(text: &str, code: &str) -> Result<(Url, String)> {
     Ok((url, passcode))
 }
 
-pub struct Cloud<'a> {
+pub struct Cloud {
     client: Client,
-    cookie: Option<&'a str>,
+    session: Option<Arc<Session>>,
 }
 
 // 列表和批量下载共用分页逻辑。按文件 ID 跨页去重，显示顺序由客户端决定。
@@ -133,46 +140,32 @@ async fn read_pages(
     Ok(())
 }
 
-impl<'a> Cloud<'a> {
-    pub fn new(cookie: Option<&'a str>) -> Result<Self> {
-        let client = Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .context("无法连接夸克，请稍后重试。")?;
-        Ok(Self { client, cookie })
+#[derive(Debug)]
+struct ShareError(&'static str);
+impl std::fmt::Display for ShareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for ShareError {}
+
+impl Cloud {
+    pub fn new(session: Option<Arc<Session>>) -> Result<Self> {
+        Ok(Self {
+            client: session::client()?,
+            session,
+        })
     }
 
     async fn request(&self, req: RequestBuilder, failure: &'static str) -> Result<Value> {
-        let mut req = req
-            .query(&[("pr", "ucpro"), ("fr", "pc"), ("uc_param_str", "")])
-            .header(header::REFERER, "https://pan.quark.cn/")
-            .header(header::ORIGIN, "https://pan.quark.cn");
-        if let Some(cookie) = self.cookie {
-            req = req.header(header::COOKIE, cookie);
-        }
-        let response = req
-            .send()
-            .await
-            .context("连接夸克失败，请检查网络后重试。")?;
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            bail!("请到「登录」页重新登录。");
-        }
-        let bytes = response
-            .error_for_status()
-            .context(failure)?
-            .bytes()
-            .await
-            .context(failure)?;
-        let mut body: Value = serde_json::from_slice(&bytes).context(failure)?;
-        if body["status"].as_i64() == Some(401) {
-            bail!("请到「登录」页重新登录。");
-        }
+        let req = req.query(&[("pr", "ucpro"), ("fr", "pc"), ("uc_param_str", "")]);
+        let mut body =
+            session::request(&self.client, self.session.as_deref(), req, failure).await?;
         ensure!(
-            body["code"].as_i64().is_none_or(|code| code == 0)
-                && body["status"].as_i64().is_none_or(|status| status == 200)
+            session::number(&body["code"]).is_none_or(|code| code == 0)
+                && session::number(&body["status"]).is_none_or(|status| status == 200)
                 && !body["data"].is_null(),
-            failure
+            ShareError(failure)
         );
         Ok(body["data"].take())
     }
@@ -195,6 +188,10 @@ impl<'a> Cloud<'a> {
             .and_then(|s| s.split('/').next())
             .filter(|s| !s.is_empty())
             .context("请复制夸克分享链接，或切换到「我的网盘」。")?;
+        self.open_share(id, &passcode).await
+    }
+
+    async fn open_share(&self, id: &str, passcode: &str) -> Result<Source> {
         let failure = "无法打开分享，请检查链接和提取码是否有效。";
         let data = self
             .request(
@@ -212,6 +209,7 @@ impl<'a> Cloud<'a> {
         Ok(Source::Share {
             id: id.into(),
             token: token.into(),
+            passcode: passcode.into(),
         })
     }
 
@@ -250,10 +248,10 @@ impl<'a> Cloud<'a> {
                 return Ok(vec![File::direct(name.into())]);
             }
             Source::Drive => {
-                ensure!(self.cookie.is_some(), "请先登录夸克网盘。");
+                ensure!(self.session.is_some(), "请先登录夸克网盘。");
                 self.client.get(format!("{API}/file/sort"))
             }
-            Source::Share { id, token } => self
+            Source::Share { id, token, .. } => self
                 .client
                 .get(format!("{API}/share/sharepage/detail"))
                 .query(&[
@@ -276,15 +274,45 @@ impl<'a> Cloud<'a> {
             .as_array()
             .context(failure)?
             .iter()
-            .map(|v| File::parse(v).context(failure))
+            .map(|v| {
+                let mut file = File::parse(v).context(failure)?;
+                file.parent = directory.to_owned();
+                Ok(file)
+            })
             .collect()
+    }
+
+    pub async fn resolve(&self, source: &Source, file: &File) -> Result<(String, Option<String>)> {
+        let url = match self.download_url(source, file).await {
+            Err(error) if error.is::<ShareError>() && matches!(source, Source::Share { .. }) => {
+                // 排队时间较长时，分享凭据和文件凭据都可能失效。按原目录和文件 ID 重新定位。
+                let Source::Share { id, passcode, .. } = source else {
+                    unreachable!()
+                };
+                let fresh = self.open_share(id, passcode).await?;
+                let entry = self
+                    .list_all(&fresh, &file.parent)
+                    .await?
+                    .into_iter()
+                    .find(|entry| entry.id == file.id && !entry.dir && entry.size == file.size)
+                    .context("分享文件已变化，请重新打开分享。")?;
+                self.download_url(&fresh, &entry).await?
+            }
+            result => result?,
+        };
+        let cookie = if Url::parse(&url).is_ok_and(|url| is_quark(&url)) {
+            self.session.as_deref().map(Session::cookie).transpose()?
+        } else {
+            None
+        };
+        Ok((url, cookie))
     }
 
     pub async fn download_url(&self, source: &Source, file: &File) -> Result<String> {
         let request = match source {
             Source::Direct(url) => return Ok(url.clone()),
             Source::Drive => self.post("file/download", json!({"fids":[file.id]})),
-            Source::Share { id, token } => self
+            Source::Share { id, token, .. } => self
                 .post(
                     "file/download",
                     json!({
@@ -293,7 +321,7 @@ impl<'a> Cloud<'a> {
                 )
                 .query(&[("entry", "ft")]),
         };
-        let failure = "无法获取下载地址，请检查登录状态后重新打开文件。";
+        let failure = "无法获取下载地址，请重新打开文件或检查分享是否有效。";
         let data = self.request(request, failure).await?;
         let first = data
             .as_array()
@@ -301,7 +329,9 @@ impl<'a> Cloud<'a> {
             .or_else(|| data["files"].as_array())
             .and_then(|a| a.first())
             .unwrap_or(&data);
-        let link = first["download_url"].as_str().context(failure)?;
+        let link = first["download_url"]
+            .as_str()
+            .context(ShareError(failure))?;
         ensure!(
             Url::parse(link)
                 .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()),

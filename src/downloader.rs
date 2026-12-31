@@ -2,7 +2,7 @@
 
 use crate::{
     planner::{Segment, split},
-    probe::{parse_worker_range, probe},
+    probe::{ProbeResult, parse_worker_range, probe},
     qmeta::{self, QMeta},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -20,6 +20,24 @@ use std::{
 use tokio::{sync::mpsc, task::JoinSet, time::sleep};
 
 const MAX_RETRIES: u32 = 7;
+const MAX_RECOVERIES: u32 = 12;
+
+#[derive(Debug)]
+pub(crate) struct Recoverable(pub String);
+
+impl std::fmt::Display for Recoverable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Recoverable {}
+
+fn can_recover(error: &anyhow::Error) -> bool {
+    error.is::<Recoverable>()
+        || error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_body() || e.is_request())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cancelled;
@@ -50,6 +68,11 @@ pub enum DownloadEvent {
         segments: usize,
         resumed: u64,
         ranged: bool,
+    },
+    Reconnecting {
+        attempt: u32,
+        wait: Duration,
+        reason: String,
     },
     Retry {
         segment: usize,
@@ -188,6 +211,106 @@ impl Downloader {
         if is_cancelled(&config.cancel) {
             return Err(Cancelled.into());
         }
+        let mut saved = 0;
+        self.run_once(config, events, info, &mut saved, false).await
+    }
+
+    /// 每次只由文件任务取一次新地址，分片全部停写、保存断点后才进入下一轮。
+    pub async fn run_resolving(
+        &self,
+        job: crate::queue::Job,
+        resolve: impl AsyncFn(&crate::cloud::File) -> Result<(String, Option<String>)>,
+    ) -> Result<DownloadResult> {
+        let mut original: Option<ProbeResult> = None;
+        let mut written = 0;
+        let mut failures = 0;
+        let mut high_water = 0;
+        let cancel = Some(job.cancel.clone());
+        loop {
+            let attempt = async {
+                while job.pause.load(Ordering::Relaxed) {
+                    sleep(Duration::from_millis(120)).await;
+                }
+                let (url, cookie) = resolve(&job.item.file).await?;
+                let info = probe(&self.client, &url, cookie.as_deref()).await?;
+                Ok::<_, anyhow::Error>((url, cookie, info))
+            };
+            let endpoint = tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel.as_deref()) => return Err(Cancelled.into()),
+                endpoint = attempt => endpoint,
+            };
+            let error = match endpoint {
+                Ok((url, cookie, info)) => {
+                    ensure!(
+                        job.item.file.size.is_none_or(|size| size == info.total),
+                        "下载内容与文件列表中的大小不一致，已停止写入。"
+                    );
+                    if let Some(previous) = &original {
+                        ensure!(
+                            previous == &info,
+                            "下载地址对应的文件版本或分片能力已变化，已保留断点。"
+                        );
+                    }
+                    let resume = written > 0 && info.accepts_ranges;
+                    original = Some(info.clone());
+                    let config = DownloadConfig {
+                        url,
+                        cookie,
+                        output: job.item.output.clone(),
+                        threads: job.connections,
+                        pause: Some(job.pause.clone()),
+                        cancel: cancel.clone(),
+                    };
+                    match self
+                        .run_once(config, job.events.clone(), info, &mut written, resume)
+                        .await
+                    {
+                        Ok(result) => return Ok(result),
+                        Err(error) => error,
+                    }
+                }
+                Err(error) => error,
+            };
+            if is_cancelled(&cancel) {
+                return Err(Cancelled.into());
+            }
+            if !can_recover(&error) {
+                return Err(error);
+            }
+            // 只有有效续传进度才重置连续失败计数。长文件可以多次换链，死链不会无限循环。
+            if written > high_water && original.as_ref().is_some_and(|info| info.accepts_ranges) {
+                failures = 0;
+                high_water = written;
+            }
+            if failures >= MAX_RECOVERIES {
+                bail!("多次重连后下载仍无法继续：{error}");
+            }
+            let wait = Duration::from_secs(1 << failures.min(5));
+            failures += 1;
+            let _ = job.events.send(DownloadEvent::Reconnecting {
+                attempt: failures,
+                wait,
+                reason: error.to_string(),
+            });
+            tokio::select! {
+                _ = wait_cancelled(cancel.as_deref()) => return Err(Cancelled.into()),
+                _ = sleep(wait) => {}
+            }
+        }
+    }
+
+    async fn run_once(
+        &self,
+        config: DownloadConfig,
+        events: mpsc::UnboundedSender<DownloadEvent>,
+        info: ProbeResult,
+        saved: &mut u64,
+        resume: bool,
+    ) -> Result<DownloadResult> {
+        if is_cancelled(&config.cancel) {
+            return Err(Cancelled.into());
+        }
         let total = info.total;
         let ranged = info.accepts_ranges;
         let segments = if ranged || total == 0 {
@@ -203,8 +326,21 @@ impl Downloader {
             fs::create_dir_all(parent).context("无法创建下载文件夹")?;
         }
         let meta_path = qmeta_path(&config.output);
-        let written = load_or_reset(&config.output, &meta_path, total, &segments, ranged)
-            .context("无法准备下载文件，请检查磁盘空间和文件夹权限")?;
+        let written = if resume {
+            ensure!(
+                fs::metadata(&config.output)?.len() == total,
+                "本地文件大小已变化，无法续传。"
+            );
+            let meta = qmeta::load(&meta_path, &segments).context("断点已变化，无法安全续传。")?;
+            ensure!(
+                meta.total == total && meta.written.iter().sum::<u64>() == *saved,
+                "断点与下载进度不一致。"
+            );
+            meta.written
+        } else {
+            load_or_reset(&config.output, &meta_path, total, &segments, ranged)
+                .context("无法准备下载文件，请检查磁盘空间和文件夹权限")?
+        };
         let resumed = written.iter().sum::<u64>();
         let remaining = segments
             .iter()
@@ -293,7 +429,9 @@ impl Downloader {
         transfer.progress(&writer);
         if failure.is_some() || writer.written != total {
             if total > 0 && writer.written > 0 {
-                let _ = qmeta::save(&transfer.meta_path, &writer.meta, &transfer.segments);
+                qmeta::save(&transfer.meta_path, &writer.meta, &transfer.segments)
+                    .context("保存下载断点失败")?;
+                *saved = writer.written;
             }
             return Err(failure.unwrap_or_else(|| anyhow!("下载结束但仍有未完成分片")));
         }
@@ -325,6 +463,15 @@ impl Downloader {
             let request = apply_headers(request, config.cookie.as_deref(), if_range);
             let reason = match request.send().await {
                 Err(error) => network_reason(&error).into(),
+                Ok(response)
+                    if matches!(response.status().as_u16(), 401 | 403 | 404 | 410 | 412) =>
+                {
+                    return Err(Recoverable(format!(
+                        "下载地址返回 HTTP {}",
+                        response.status().as_u16()
+                    ))
+                    .into());
+                }
                 Ok(response) if ranged && response.status() != StatusCode::PARTIAL_CONTENT => {
                     format!(
                         "HTTP {}，服务器未返回请求的分片",
@@ -342,6 +489,13 @@ impl Downloader {
                             .and_then(|v| v.to_str().ok())
                             .context("分片缺少 Content-Range")?;
                         let (start, end) = parse_worker_range(value)?;
+                        let total = value
+                            .split_once('/')
+                            .and_then(|(_, v)| v.parse::<u64>().ok());
+                        ensure!(
+                            total == transfer.segments.last().map(|s| s.end + 1),
+                            "分片返回的文件大小不一致"
+                        );
                         ensure!(
                             start == segment.start + offset && start <= end && end <= segment.end,
                             "分片 {} 响应范围错误",
@@ -369,10 +523,11 @@ impl Downloader {
                 }
             };
             if attempt == MAX_RETRIES {
-                bail!(
+                return Err(Recoverable(format!(
                     "分片 {} 在重试 {MAX_RETRIES} 次后仍失败：{reason}",
                     segment.index + 1
-                );
+                ))
+                .into());
             }
             // 服务器不支持 Range 时只能从头获取，不能把新的完整响应接在旧数据后。
             if !ranged && offset > 0 {

@@ -3,6 +3,7 @@
 //! 该模块只负责登录会话和 Cookie 获取。下载器通过 `DownloadConfig.cookie`
 //! 消费登录结果，GUI 与命令行都可以复用同一套协议。
 
+use crate::session::{self, Session};
 use anyhow::{Context, Result, anyhow};
 use qrcode::{QrCode, render::unicode};
 use reqwest::{Client, StatusCode, header};
@@ -273,7 +274,7 @@ impl QrLogin {
             let Some((name, value)) = first.split_once('=') else {
                 continue;
             };
-            if !name.trim().is_empty() {
+            if !name.trim().is_empty() && !value.trim().is_empty() {
                 self.cookies
                     .insert(name.trim().to_owned(), value.trim().to_owned());
             }
@@ -290,26 +291,9 @@ impl QrLogin {
 }
 
 /// 使用已保存的 Cookie 查询网盘容量，返回总容量和已用容量。
-pub async fn fetch_capacity(cookie: &str) -> Result<(u64, u64)> {
-    let client = Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(12))
-        .build()
-        .context("创建容量查询 HTTP 客户端失败")?;
-    let response = client
-        .get("https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&uc_param_str=&fetch_subscribe=true")
-        .header(header::COOKIE, cookie)
-        .header(header::REFERER, "https://pan.quark.cn/")
-        .header(header::ACCEPT, "application/json, text/plain, */*")
-        .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9")
-        .send()
-        .await
-        .context("查询网盘容量失败")?;
-    if !response.status().is_success() {
-        return Err(anyhow!("查询网盘容量返回 HTTP {}", response.status()));
-    }
-    let body = response.bytes().await.context("读取网盘容量响应失败")?;
-    let envelope: Value = serde_json::from_slice(&body).context("解析网盘容量响应失败")?;
+pub async fn fetch_capacity(session: &Session) -> Result<(u64, u64)> {
+    let client = session::client()?;
+    let envelope = session::request(&client, Some(session), client.get("https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&uc_param_str=&fetch_subscribe=true"), "查询网盘容量失败").await?;
     parse_capacity(&envelope)
 }
 
@@ -357,29 +341,15 @@ fn parse_account(value: &Value) -> AccountInfo {
 }
 
 /// 使用现有 Cookie 读取当前账号的昵称和头像。
-pub async fn fetch_account_info(cookie: &str) -> Result<AccountInfo> {
-    let client = Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(12))
-        .build()
-        .context("创建账号信息 HTTP 客户端失败")?;
-    let response = client
-        .get("https://pan.quark.cn/account/info?fr=pc&platform=pc")
-        .header(header::COOKIE, cookie)
-        .header(header::REFERER, "https://pan.quark.cn/")
-        .header(header::ACCEPT, "application/json, text/plain, */*")
-        .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9")
-        .send()
-        .await
-        .context("查询账号信息失败")?;
-    if !response.status().is_success() {
-        return Err(anyhow!("查询账号信息返回 HTTP {}", response.status()));
-    }
-    let envelope: Value = response
-        .bytes()
-        .await
-        .context("读取账号信息响应失败")
-        .and_then(|body| serde_json::from_slice(&body).context("解析账号信息响应失败"))?;
+pub async fn fetch_account_info(session: &Session) -> Result<AccountInfo> {
+    let client = session::client()?;
+    let envelope = session::request(
+        &client,
+        Some(session),
+        client.get("https://pan.quark.cn/account/info?fr=pc&platform=pc"),
+        "查询账号信息失败",
+    )
+    .await?;
     let info = parse_account(&envelope);
     if envelope.get("success").and_then(Value::as_bool) == Some(false)
         || (info.nickname.is_empty() && info.avatar_url.is_empty())
@@ -395,7 +365,15 @@ pub fn save_cookie(path: &Path, cookie: &str) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("创建 Cookie 目录 {} 失败", parent.display()))?;
     }
-    std::fs::write(path, cookie)
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(cookie.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
         .with_context(|| format!("保存 Cookie 到 {} 失败", path.display()))?;
     Ok(())
 }
@@ -417,6 +395,13 @@ pub fn default_cookie_path() -> std::path::PathBuf {
         return path.into();
     }
     if let Some(home) = std::env::var_os("HOME") {
+        return std::path::PathBuf::from(home).join(".config/feiwu/cookie");
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let old = std::path::PathBuf::from("feiwu.cookie");
+        if old.is_file() {
+            return old;
+        }
         return std::path::PathBuf::from(home).join(".config/feiwu/cookie");
     }
     std::path::PathBuf::from("feiwu.cookie")

@@ -159,6 +159,17 @@ pub fn event_message(event: &DownloadEvent) -> Option<(Level, String)> {
             }
             Some((Level::Info, message))
         }
+        DownloadEvent::Reconnecting {
+            attempt,
+            wait,
+            reason,
+        } => Some((
+            Level::Warn,
+            format!(
+                "{reason}，{} 秒后重新获取下载地址（第 {attempt} 次）",
+                wait.as_secs()
+            ),
+        )),
         DownloadEvent::Retry {
             segment,
             retry,

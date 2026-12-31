@@ -752,7 +752,7 @@ impl DownloadState {
                 task.connections = Some(connections);
                 (resumed, total, true)
             }
-            DownloadEvent::Retry { .. } => {
+            DownloadEvent::Retry { .. } | DownloadEvent::Reconnecting { .. } => {
                 task.retries += 1;
                 return;
             }

@@ -10,6 +10,10 @@ pub mod qmeta;
 pub mod qrlogin;
 pub mod queue;
 pub mod run_log;
+pub mod session;
 
 pub use downloader::{Cancelled, DownloadConfig, DownloadEvent, DownloadResult, Downloader};
 pub use planner::{Segment, split};
+
+#[cfg(test)]
+mod recovery_tests;

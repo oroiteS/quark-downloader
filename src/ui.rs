@@ -12,7 +12,8 @@ mod theme;
 use account::LoginSnapshot;
 use anyhow::{Context as AnyhowContext, Result as AnyResult};
 use downloads::DownloadBatch;
-use feiwu::cloud::{self, Cloud, File, Source};
+use feiwu::cloud::{Cloud, File, Source};
+use feiwu::session::Session;
 use feiwu::{
     file_order::NameOrder,
     qrlogin::{
@@ -1531,7 +1532,7 @@ fn render_user_menu(
                         .child("设置")
                         .on_click(cx.listener(DownloaderView::open_settings)),
                 )
-                .when(login.cookie.is_some(), |menu| {
+                .when(login.session.is_some(), |menu| {
                     menu.child(
                         control("menu-logout", p)
                             .text_color(p.danger)
@@ -1737,7 +1738,7 @@ pub fn run(url: Option<String>, output_dir: Option<PathBuf>, threads: usize) {
             name_order: settings.name_order,
             output_dir: settings.output_dir.clone(),
             limits: settings.limits,
-            cookie: login_shared.lock().unwrap().cookie.clone(),
+            session: login_shared.lock().unwrap().session.clone(),
         }
         .start(Arc::clone(&shared), Arc::clone(&history));
     }

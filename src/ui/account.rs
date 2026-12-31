@@ -2,7 +2,7 @@ use super::*;
 
 #[derive(Clone, Default)]
 pub(super) struct LoginSnapshot {
-    pub cookie: Option<Arc<str>>,
+    pub session: Option<Arc<Session>>,
     pub revision: u64,
     account: AccountInfo,
     avatar: Option<Arc<Image>>,
@@ -22,12 +22,16 @@ impl LoginSnapshot {
             .as_ref()
             .and_then(|_| load_account_profile())
             .unwrap_or_default();
-        let cookie = saved
+        let path = saved.as_ref().map(|_| default_cookie_path());
+        let session = saved
             .or_else(|| std::env::var("FEIWU_COOKIE").ok())
             .filter(|s| !s.trim().is_empty())
-            .map(Arc::from);
+            .map(|value| Arc::new(Session::new(value, path)));
+        if let Some(session) = &session {
+            session.keep_alive();
+        }
         let state = Arc::new(Mutex::new(Self {
-            cookie,
+            session,
             account,
             ..Self::default()
         }));
@@ -36,7 +40,7 @@ impl LoginSnapshot {
     }
 
     pub fn name(&self) -> &str {
-        if self.cookie.is_none() {
+        if self.session.is_none() {
             "未登录"
         } else if !self.account.nickname.is_empty() {
             &self.account.nickname
@@ -52,7 +56,7 @@ impl LoginSnapshot {
     fn storage(&self) -> String {
         match self.capacity {
             Some((total, used)) => format!("{} / {}", space(used), space(total)),
-            None if self.cookie.is_none() => "登录后显示空间".into(),
+            None if self.session.is_none() => "登录后显示空间".into(),
             None if self.refreshing => "正在读取空间…".into(),
             None => "空间暂不可用".into(),
         }
@@ -180,8 +184,19 @@ impl DownloaderView {
 
     pub(super) fn logout(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         let mut state = self.login.lock().unwrap();
-        if let Err(error) = fs::remove_file(default_cookie_path())
-            && error.kind() != std::io::ErrorKind::NotFound
+        let remove = || -> AnyResult<()> {
+            if let Err(error) = fs::remove_file(default_cookie_path())
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error.into());
+            }
+            Ok(())
+        };
+        if state
+            .session
+            .as_ref()
+            .map_or_else(remove, |old| old.close_with(remove))
+            .is_err()
         {
             state.message = "无法清除本地登录信息，请检查文件权限后重试。".into();
         } else {
@@ -243,7 +258,7 @@ impl DownloaderView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let signed_in = login.cookie.is_some();
+        let signed_in = login.session.is_some();
         let qr_area = div()
             .size(px(264.))
             .rounded_lg()
@@ -445,10 +460,16 @@ async fn scan(shared: &Arc<Mutex<LoginSnapshot>>, id: u64) -> AnyResult<()> {
             if state.scan_id != id {
                 return Ok(());
             }
-            save_cookie(&default_cookie_path(), &cookie)
+            let save = || save_cookie(&default_cookie_path(), &cookie);
+            state
+                .session
+                .as_ref()
+                .map_or_else(save, |old| old.close_with(save))
                 .context("无法保存登录信息，请检查文件权限。")?;
+            let session = Arc::new(Session::new(cookie, Some(default_cookie_path())));
+            session.keep_alive();
             *state = LoginSnapshot {
-                cookie: Some(Arc::from(cookie)),
+                session: Some(session),
                 account,
                 revision: state.revision + 1,
                 verified: true,
@@ -464,7 +485,7 @@ async fn scan(shared: &Arc<Mutex<LoginSnapshot>>, id: u64) -> AnyResult<()> {
 
 fn refresh_profile(shared: &Arc<Mutex<LoginSnapshot>>) {
     let mut state = shared.lock().unwrap();
-    let Some(cookie) = state.cookie.clone() else {
+    let Some(session) = state.session.clone() else {
         return;
     };
     if state.refreshing {
@@ -476,7 +497,7 @@ fn refresh_profile(shared: &Arc<Mutex<LoginSnapshot>>) {
     thread::spawn(move || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let (account, capacity) =
-                tokio::join!(fetch_account_info(&cookie), fetch_capacity(&cookie));
+                tokio::join!(fetch_account_info(&session), fetch_capacity(&session));
             let avatar_url = {
                 let mut state = shared.lock().unwrap();
                 if state.revision != revision {

@@ -211,7 +211,9 @@ async fn run_download(
                 result.output.display(),
                 result.segments
             ),
-            DownloadEvent::Planned { .. } | DownloadEvent::Retry { .. } => {}
+            DownloadEvent::Planned { .. }
+            | DownloadEvent::Reconnecting { .. }
+            | DownloadEvent::Retry { .. } => {}
         }
     }
     task.await??;
