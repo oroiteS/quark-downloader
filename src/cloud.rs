@@ -143,6 +143,7 @@ async fn read_pages(
 #[derive(Debug, PartialEq, Eq)]
 pub enum ShareError {
     Unavailable,
+    Revoked,
     PasscodeRequired,
     Other(&'static str),
 }
@@ -152,6 +153,7 @@ impl ShareError {
         match code {
             41004 | 41038 => Self::Unavailable,
             41008 => Self::PasscodeRequired,
+            41012 => Self::Revoked,
             _ => Self::Other(fallback),
         }
     }
@@ -161,6 +163,7 @@ impl std::fmt::Display for ShareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Unavailable => "夸克找不到分享的文件，请联系分享者重新分享。",
+            Self::Revoked => "分享者已取消分享，请向对方索取新链接。",
             Self::PasscodeRequired => "这个分享需要提取码，请在上方填写后再解析。",
             Self::Other(message) => message,
         })
@@ -315,7 +318,12 @@ impl Cloud {
 
     pub async fn resolve(&self, source: &Source, file: &File) -> Result<(String, Option<String>)> {
         let url = match self.download_url(source, file).await {
-            Err(error) if error.is::<ShareError>() && matches!(source, Source::Share { .. }) => {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<ShareError>(),
+                    Some(ShareError::Other(_) | ShareError::Unavailable)
+                ) && matches!(source, Source::Share { .. }) =>
+            {
                 // 排队时间较长时，分享凭据和文件凭据都可能失效。按原目录和文件 ID 重新定位。
                 let Source::Share { id, passcode, .. } = source else {
                     unreachable!()
@@ -380,6 +388,10 @@ mod tests {
     async fn missing_share_and_missing_passcode_are_distinct_from_login_errors() {
         let cloud = Cloud::new(Some(Arc::new(Session::new("__pus=test".into(), None)))).unwrap();
         for (response, expected) in [
+            (
+                "404 Not Found\r\nConnection: close\r\n\r\n{\"status\":404,\"code\":41012}",
+                ShareError::Revoked,
+            ),
             (
                 "404 Not Found\r\nConnection: close\r\n\r\n{\"status\":404,\"code\":41004,\"message\":\"private\"}",
                 ShareError::Unavailable,

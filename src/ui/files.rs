@@ -80,7 +80,7 @@ impl Browser {
                 if let Err(error) = response {
                     state.share_unavailable = matches!(
                         error.downcast_ref::<ShareError>(),
-                        Some(ShareError::Unavailable)
+                        Some(ShareError::Unavailable | ShareError::Revoked)
                     );
                     state.error = error.to_string();
                 }
