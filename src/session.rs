@@ -192,6 +192,21 @@ pub(crate) fn client() -> Result<Client> {
         .context("无法连接夸克，请稍后重试。")
 }
 
+/// 只传递业务码，不把响应正文、临时凭证或带签名的地址带到界面。
+#[derive(Debug)]
+pub(crate) struct ApiError {
+    pub code: i64,
+    pub failure: &'static str,
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}（错误码 {}）", self.failure, self.code)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
 pub(crate) async fn request(
     client: &Client,
     session: Option<&Session>,
@@ -227,8 +242,11 @@ async fn request_with_config(
         let status = response.status().as_u16();
         check_temporary(status)?;
         let rejected = matches!(status, 401 | 412);
-        ensure!(response.status().is_success() || rejected, failure);
-        if let (Some(session), Some(sent)) = (session, &sent) {
+        let success = response.status().is_success();
+        ensure!(success || response.status().is_client_error(), failure);
+        if (success || rejected)
+            && let (Some(session), Some(sent)) = (session, &sent)
+        {
             session.merge(sent, response.headers())?;
         }
         let body: Value = if rejected {
@@ -245,6 +263,13 @@ async fn request_with_config(
             .find(|&v| matches!(v, 401 | 412))
             .unwrap_or(status as i64);
         if !matches!(code, 401 | 412) {
+            // 分享接口把文件不存在和缺少提取码都放在 HTTP 404 的 JSON 响应里。
+            if !success {
+                let code = number(&body["code"])
+                    .filter(|&n| n != 0)
+                    .unwrap_or(status as i64);
+                return Err(ApiError { code, failure }.into());
+            }
             return Ok(body);
         }
         let (Some(session), Some(sent)) = (session, sent) else {

@@ -1,5 +1,5 @@
 use super::*;
-use feiwu::batch::Selection;
+use feiwu::{batch::Selection, cloud::ShareError};
 
 #[derive(Default)]
 pub(super) struct Browser {
@@ -12,6 +12,7 @@ pub(super) struct Browser {
     selection: Selection,
     busy: bool,
     error: String,
+    share_unavailable: bool,
 }
 
 impl Browser {
@@ -77,6 +78,10 @@ impl Browser {
                 let mut state = result.lock().unwrap();
                 state.busy = false;
                 if let Err(error) = response {
+                    state.share_unavailable = matches!(
+                        error.downcast_ref::<ShareError>(),
+                        Some(ShareError::Unavailable)
+                    );
                     state.error = error.to_string();
                 }
             }
@@ -117,11 +122,7 @@ impl DownloaderView {
         }
     }
 
-    fn navigate(
-        &mut self,
-        change: impl FnOnce(&mut Vec<(String, String)>),
-        cx: &mut Context<Self>,
-    ) {
+    fn navigate(&mut self, change: impl FnOnce(&mut Browser), cx: &mut Context<Self>) {
         let session = self.login.lock().unwrap().session.clone();
         let mut next = {
             let current = self.browser().lock().unwrap();
@@ -132,7 +133,7 @@ impl DownloaderView {
                 ..Default::default()
             }
         };
-        change(&mut next.path);
+        change(&mut next);
         let next = next.load(session);
         match self.home_tab {
             HomeTab::Share => self.share = next,
@@ -230,7 +231,7 @@ impl DownloaderView {
         if open && file.dir && !range && !toggle {
             let folder = (file.id.clone(), file.name.clone());
             drop(browser);
-            self.navigate(|path| path.push(folder), cx);
+            self.navigate(|next| next.path.push(folder), cx);
         } else {
             browser.selection.click(index, toggle, range);
             cx.notify();
@@ -364,12 +365,15 @@ impl DownloaderView {
                         .child(field_label("提取码", p))
                         .child(self.code_input.clone()),
                 )
-                .when(browser.source.is_some() && !browser.busy, |el| {
-                    el.child(
-                        button("replace-share", "粘贴新链接", p)
-                            .on_click(cx.listener(Self::paste_link)),
-                    )
-                })
+                .when(
+                    (browser.source.is_some() || browser.share_unavailable) && !browser.busy,
+                    |el| {
+                        el.child(
+                            button("replace-share", "粘贴新链接", p)
+                                .on_click(cx.listener(Self::paste_link)),
+                        )
+                    },
+                )
                 .child(if browser.busy {
                     disabled("解析中…", p)
                 } else {
@@ -451,8 +455,8 @@ impl DownloaderView {
                 toolbar = toolbar.child(button("folder-up", "上一级", p).on_click(cx.listener(
                     |view, _, _, cx| {
                         view.navigate(
-                            |path| {
-                                path.pop();
+                            |next| {
+                                next.path.pop();
                             },
                             cx,
                         )
@@ -460,10 +464,19 @@ impl DownloaderView {
                 )));
             }
             if !browser.busy && !matches!(browser.source, Some(Source::Direct(_))) {
-                toolbar = toolbar.child(
-                    button("drive-refresh", "刷新", p)
-                        .on_click(cx.listener(|view, _, _, cx| view.navigate(|_| {}, cx))),
-                );
+                toolbar = toolbar.child(button("drive-refresh", "刷新", p).on_click(cx.listener(
+                    |view, _, _, cx| {
+                        view.navigate(
+                            |next| {
+                                // 刷新分享凭证时保留当前目录和原提取码。
+                                if matches!(next.source, Some(Source::Share { .. })) {
+                                    next.source = None;
+                                }
+                            },
+                            cx,
+                        )
+                    },
+                )));
             }
         }
         let empty = div()
@@ -520,10 +533,9 @@ impl DownloaderView {
         } else if !browser.error.is_empty() {
             empty
                 .child(div().text_color(p.danger).child(browser.error.clone()))
-                .when(share, |el| {
+                .when(share && !browser.share_unavailable, |el| {
                     el.child(
-                        button("paste-share", "重新粘贴并解析", p)
-                            .on_click(cx.listener(Self::paste_link)),
+                        button("retry-share", "重新解析", p).on_click(cx.listener(Self::open_link)),
                     )
                 })
         } else if share && browser.source.is_none() {

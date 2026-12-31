@@ -140,11 +140,30 @@ async fn read_pages(
     Ok(())
 }
 
-#[derive(Debug)]
-struct ShareError(&'static str);
+#[derive(Debug, PartialEq, Eq)]
+pub enum ShareError {
+    Unavailable,
+    PasscodeRequired,
+    Other(&'static str),
+}
+
+impl ShareError {
+    fn from_code(code: i64, fallback: &'static str) -> Self {
+        match code {
+            41004 | 41038 => Self::Unavailable,
+            41008 => Self::PasscodeRequired,
+            _ => Self::Other(fallback),
+        }
+    }
+}
+
 impl std::fmt::Display for ShareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(match self {
+            Self::Unavailable => "夸克找不到分享的文件，请联系分享者重新分享。",
+            Self::PasscodeRequired => "这个分享需要提取码，请在上方填写后再解析。",
+            Self::Other(message) => message,
+        })
     }
 }
 impl std::error::Error for ShareError {}
@@ -160,12 +179,24 @@ impl Cloud {
     async fn request(&self, req: RequestBuilder, failure: &'static str) -> Result<Value> {
         let req = req.query(&[("pr", "ucpro"), ("fr", "pc"), ("uc_param_str", "")]);
         let mut body =
-            session::request(&self.client, self.session.as_deref(), req, failure).await?;
+            match session::request(&self.client, self.session.as_deref(), req, failure).await {
+                Ok(body) => body,
+                Err(error) => {
+                    if let Some(api) = error.downcast_ref::<session::ApiError>() {
+                        let issue = ShareError::from_code(api.code, failure);
+                        if !matches!(issue, ShareError::Other(_)) {
+                            return Err(issue.into());
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+        let code = session::number(&body["code"]).unwrap_or(0);
         ensure!(
-            session::number(&body["code"]).is_none_or(|code| code == 0)
+            code == 0
                 && session::number(&body["status"]).is_none_or(|status| status == 200)
                 && !body["data"].is_null(),
-            ShareError(failure)
+            ShareError::from_code(code, failure)
         );
         Ok(body["data"].take())
     }
@@ -331,7 +362,7 @@ impl Cloud {
             .unwrap_or(&data);
         let link = first["download_url"]
             .as_str()
-            .context(ShareError(failure))?;
+            .context(ShareError::Other(failure))?;
         ensure!(
             Url::parse(link)
                 .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()),
@@ -344,6 +375,48 @@ impl Cloud {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_share_and_missing_passcode_are_distinct_from_login_errors() {
+        let cloud = Cloud::new(Some(Arc::new(Session::new("__pus=test".into(), None)))).unwrap();
+        for (response, expected) in [
+            (
+                "404 Not Found\r\nConnection: close\r\n\r\n{\"status\":404,\"code\":41004,\"message\":\"private\"}",
+                ShareError::Unavailable,
+            ),
+            (
+                "404 Not Found\r\nConnection: close\r\n\r\n{\"status\":404,\"code\":41038}",
+                ShareError::Unavailable,
+            ),
+            (
+                "200 OK\r\nConnection: close\r\n\r\n{\"status\":404,\"code\":\"41008\"}",
+                ShareError::PasscodeRequired,
+            ),
+        ] {
+            let (url, server) = crate::recovery_tests::server(vec![response]);
+            let error = cloud
+                .request(cloud.client.get(url), "列表读取失败")
+                .await
+                .unwrap_err();
+            assert_eq!(error.downcast_ref::<ShareError>(), Some(&expected));
+            assert!(!error.to_string().contains("private"));
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_share_can_still_return_its_directory() {
+        let cloud = Cloud::new(None).unwrap();
+        let (url, server) = crate::recovery_tests::server(vec![
+            "200 OK\r\nConnection: close\r\n\r\n{\"status\":200,\"code\":0,\"data\":{\"list\":[{\"fid\":\"1\",\"file_name\":\"folder\",\"dir\":true}]}}",
+        ]);
+        let data = cloud
+            .request(cloud.client.get(url), "列表读取失败")
+            .await
+            .unwrap();
+        assert!(File::parse(&data["list"][0]).unwrap().dir);
+        server.join().unwrap();
+    }
 
     fn page_files(from: usize, count: usize) -> Vec<File> {
         (from..from + count)
