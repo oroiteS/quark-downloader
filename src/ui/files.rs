@@ -289,6 +289,7 @@ impl DownloaderView {
         };
         drop(browser);
         drop(login);
+        self.task_scroll = gpui::UniformListScrollHandle::new();
         batch.start(self.snapshot.clone(), self.history.clone());
         self.page = Page::Tasks;
         cx.notify();

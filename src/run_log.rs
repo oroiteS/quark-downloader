@@ -159,6 +159,13 @@ pub fn event_message(event: &DownloadEvent) -> Option<(Level, String)> {
             }
             Some((Level::Info, message))
         }
+        DownloadEvent::CheckpointWarning(reason) => Some((
+            Level::Warn,
+            format!(
+                "暂时无法保存断点（{reason}），下载继续，稍后自动重试。此时退出可能丢失最近进度。"
+            ),
+        )),
+        DownloadEvent::CheckpointRestored => Some((Level::Info, "已恢复保存断点".into())),
         DownloadEvent::Reconnecting {
             attempt,
             wait,

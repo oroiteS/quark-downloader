@@ -28,10 +28,9 @@ use gpui::{
     App, Application, AssetSource, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
     Image, ImageFormat, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, PathPromptOptions, Pixels, Point, ScrollHandle, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds,
-    WindowOptions, actions, anchored, deferred, div, fill, img, prelude::*, px, relative, rgb,
-    size,
+    MouseUpEvent, PaintQuad, PathPromptOptions, Pixels, Point, ShapedLine, SharedString, Style,
+    TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowOptions, actions,
+    anchored, deferred, div, fill, img, prelude::*, px, relative, rgb, size,
 };
 use qrcode::QrCode;
 use std::{
@@ -865,7 +864,8 @@ struct DownloaderView {
     task_menu: Option<TaskContextMenu>,
     home_tab: HomeTab,
     logs_copied_at: Option<Instant>,
-    log_scroll: ScrollHandle,
+    task_scroll: gpui::UniformListScrollHandle,
+    log_scroll: gpui::ListState,
     seen_logs: u64,
     output_dir: String,
     url_input: Entity<TextInput>,
@@ -900,7 +900,8 @@ impl DownloaderView {
             task_menu: None,
             home_tab: HomeTab::Share,
             logs_copied_at: None,
-            log_scroll: ScrollHandle::new(),
+            task_scroll: gpui::UniformListScrollHandle::new(),
+            log_scroll: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(160.)),
             seen_logs: 0,
             url_input,
         }
@@ -1033,7 +1034,7 @@ impl DownloaderView {
 
 impl Render for DownloaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot = self.snapshot.lock().unwrap().clone();
+        let snapshot = Arc::new(self.snapshot.lock().unwrap().clone());
         let login = self.login.lock().unwrap().clone();
         if login.revision != self.revision {
             self.revision = login.revision;
@@ -1179,13 +1180,16 @@ impl Render for DownloaderView {
                     .min_w(px(0.))
                     .h_full()
                     .id(("main-scroll", self.page as usize))
-                    .overflow_y_scroll()
+                    .when(self.page == Page::Tasks, |el| el.overflow_hidden())
+                    .when(self.page != Page::Tasks, |el| el.overflow_y_scroll())
                     .child(
                         div()
                             .w_full()
                             .max_w(px(1100.))
                             .mx_auto()
-                            .when(self.page == Page::Home, |el| el.h_full())
+                            .when(matches!(self.page, Page::Home | Page::Tasks), |el| {
+                                el.h_full()
+                            })
                             .child(page_content),
                     ),
             )

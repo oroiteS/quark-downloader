@@ -1,5 +1,7 @@
 //! 每个文件使用独立的分片队列和断点账本。单文件内所有写入都使用绝对偏移。
 
+mod connections;
+
 use crate::{
     planner::{Segment, split},
     probe::{ProbeResult, parse_worker_range, probe},
@@ -69,6 +71,8 @@ pub enum DownloadEvent {
         resumed: u64,
         ranged: bool,
     },
+    CheckpointWarning(String),
+    CheckpointRestored,
     Reconnecting {
         attempt: u32,
         wait: Duration,
@@ -99,6 +103,7 @@ pub struct DownloadResult {
 #[derive(Clone)]
 pub struct Downloader {
     client: Client,
+    connections: &'static connections::Connections,
 }
 
 // 一个文件只保存一份分片表。已写总量随写入递增，避免每个数据块都遍历所有分片。
@@ -116,6 +121,7 @@ struct Writer {
     meta: QMeta,
     written: u64,
     last_save: Instant,
+    checkpoint_failed: bool,
     last_event: Instant,
 }
 
@@ -140,7 +146,7 @@ impl Transfer {
         writer
             .file
             .write_all(chunk)
-            .context("写入文件失败，请检查磁盘空间和文件夹权限")?;
+            .map_err(|e| anyhow!("写入下载文件失败：{e}"))?;
         writer.meta.written[part.index] = offset + len;
         writer.written += len;
         if writer.last_event.elapsed() >= Duration::from_millis(150)
@@ -149,11 +155,33 @@ impl Transfer {
             self.progress(&writer);
             writer.last_event = Instant::now();
         }
-        if writer.last_save.elapsed() >= Duration::from_secs(1) {
-            qmeta::save(&self.meta_path, &writer.meta, &self.segments)?;
+        if writer.last_save.elapsed() >= Duration::from_secs(1)
+            && writer.written < writer.meta.total
+        {
+            // 数据已成功写入。临时保存失败不应导致所有分片中止，也不能重复累计这些字节。
+            match qmeta::save(&self.meta_path, &writer.meta, &self.segments) {
+                Ok(()) if writer.checkpoint_failed => {
+                    writer.checkpoint_failed = false;
+                    let _ = self.events.send(DownloadEvent::CheckpointRestored);
+                }
+                Err(error) if !writer.checkpoint_failed => {
+                    writer.checkpoint_failed = true;
+                    let _ = self.events.send(DownloadEvent::CheckpointWarning(
+                        error.root_cause().to_string(),
+                    ));
+                }
+                _ => {}
+            }
             writer.last_save = Instant::now();
         }
         Ok(())
+    }
+
+    fn is_paused(&self) -> bool {
+        self.config
+            .pause
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     fn is_cancelled(&self) -> bool {
@@ -181,14 +209,23 @@ impl Transfer {
 
 impl Downloader {
     pub fn new() -> Result<Self> {
+        let connections = connections::shared();
         let client = Client::builder()
-            .pool_max_idle_per_host(2048)
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
             .user_agent("feiwu-rust/0.2")
             .build()
             .context("创建 HTTP 客户端失败")?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            connections,
+        })
+    }
+
+    pub fn connection_limit(&self) -> usize {
+        self.connections.limit
     }
 
     pub async fn run(
@@ -339,7 +376,7 @@ impl Downloader {
             meta.written
         } else {
             load_or_reset(&config.output, &meta_path, total, &segments, ranged)
-                .context("无法准备下载文件，请检查磁盘空间和文件夹权限")?
+                .map_err(|e| anyhow!("无法准备下载文件：{e}"))?
         };
         let resumed = written.iter().sum::<u64>();
         let remaining = segments
@@ -347,7 +384,7 @@ impl Downloader {
             .zip(&written)
             .filter(|(s, n)| s.len() > **n)
             .count();
-        let connections = config.threads.min(remaining).min(2048);
+        let connections = config.threads.min(remaining).min(self.connection_limit());
         let _ = events.send(DownloadEvent::Planned {
             total,
             connections,
@@ -376,6 +413,7 @@ impl Downloader {
                 meta: QMeta { total, written },
                 written: resumed,
                 last_save: Instant::now(),
+                checkpoint_failed: false,
                 last_event: Instant::now(),
             }),
             next: AtomicUsize::new(0),
@@ -429,8 +467,15 @@ impl Downloader {
         transfer.progress(&writer);
         if failure.is_some() || writer.written != total {
             if total > 0 && writer.written > 0 {
-                qmeta::save(&transfer.meta_path, &writer.meta, &transfer.segments)
-                    .context("保存下载断点失败")?;
+                if let Err(error) =
+                    qmeta::save(&transfer.meta_path, &writer.meta, &transfer.segments)
+                {
+                    let reason = failure
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "仍有未完成分片".into());
+                    bail!("{reason}。未能保存最新断点：{}", error.root_cause());
+                }
                 *saved = writer.written;
             }
             return Err(failure.unwrap_or_else(|| anyhow!("下载结束但仍有未完成分片")));
@@ -451,8 +496,13 @@ impl Downloader {
         if_range: Option<&str>,
     ) -> Result<()> {
         let config = &transfer.config;
-        for attempt in 0..=MAX_RETRIES {
+        let mut attempt = 0;
+        'request: loop {
             transfer.wait_if_paused().await?;
+            let slot = self.connections.slots.acquire().await?;
+            if transfer.is_paused() {
+                continue;
+            }
             let mut request = self.client.get(&config.url);
             if ranged {
                 request = request.header(
@@ -503,13 +553,27 @@ impl Downloader {
                         );
                     }
                     loop {
-                        transfer.wait_if_paused().await?;
+                        // 可续传的任务暂停时归还连接，不消耗失败重试次数。
+                        if ranged && transfer.is_paused() {
+                            continue 'request;
+                        }
+                        if !ranged {
+                            transfer.wait_if_paused().await?;
+                        }
                         match response.chunk().await {
                             Ok(Some(chunk)) => {
                                 if chunk.is_empty() {
                                     continue;
                                 }
-                                transfer.wait_if_paused().await?;
+                                if ranged && transfer.is_paused() {
+                                    continue 'request;
+                                }
+                                if !ranged {
+                                    transfer.wait_if_paused().await?;
+                                }
+                                if transfer.is_cancelled() {
+                                    return Err(Cancelled.into());
+                                }
                                 transfer.write_chunk(segment, offset, &chunk)?;
                                 offset += chunk.len() as u64;
                                 if offset == segment.len() {
@@ -522,6 +586,7 @@ impl Downloader {
                     }
                 }
             };
+            drop(slot);
             if attempt == MAX_RETRIES {
                 return Err(Recoverable(format!(
                     "分片 {} 在重试 {MAX_RETRIES} 次后仍失败：{reason}",
@@ -545,9 +610,9 @@ impl Downloader {
                 wait,
                 reason,
             });
+            attempt += 1;
             sleep(wait).await;
         }
-        unreachable!("重试次数耗尽时已经返回错误")
     }
 }
 
@@ -628,6 +693,76 @@ fn load_or_reset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_outage_does_not_interrupt_or_double_count_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("测试.mp4");
+        let file = File::create(&output).unwrap();
+        file.set_len(8).unwrap();
+        let part = Segment {
+            index: 0,
+            start: 0,
+            end: 7,
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let transfer = Transfer {
+            config: DownloadConfig {
+                url: String::new(),
+                output: output.clone(),
+                threads: 1,
+                cookie: None,
+                pause: None,
+                cancel: None,
+            },
+            segments: vec![part],
+            meta_path: qmeta_path(&output),
+            events,
+            writer: Mutex::new(Writer {
+                file,
+                meta: QMeta {
+                    total: 8,
+                    written: vec![0],
+                },
+                written: 0,
+                last_save: Instant::now(),
+                checkpoint_failed: false,
+                last_event: Instant::now(),
+            }),
+            next: AtomicUsize::new(0),
+        };
+        let write = |offset, bytes: &[u8]| {
+            transfer.writer.lock().unwrap().last_save = Instant::now() - Duration::from_secs(2);
+            transfer.write_chunk(part, offset, bytes).unwrap();
+        };
+        // 用同名目录阻止创建临时文件，不依赖运行账户的权限。
+        let tmp = qmeta_tmp_path(&output);
+        fs::create_dir(&tmp).unwrap();
+        write(0, b"ab");
+        write(2, b"cd");
+        assert_eq!(transfer.writer.lock().unwrap().written, 4);
+        fs::remove_dir(tmp).unwrap();
+        write(4, b"ef");
+        assert_eq!(
+            qmeta::load(&transfer.meta_path, &[part]).unwrap().written,
+            vec![6]
+        );
+        write(6, b"gh");
+        assert_eq!(transfer.writer.lock().unwrap().written, 8);
+        assert_eq!(fs::read(output).unwrap(), b"abcdefgh");
+        let mut states = vec![];
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                DownloadEvent::CheckpointWarning(reason) => {
+                    assert!(!reason.is_empty());
+                    states.push("warning");
+                }
+                DownloadEvent::CheckpointRestored => states.push("restored"),
+                _ => {}
+            }
+        }
+        assert_eq!(states, ["warning", "restored"]);
+    }
 
     #[test]
     fn backoff_is_bounded() {

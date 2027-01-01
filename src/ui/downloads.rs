@@ -42,10 +42,17 @@ impl DownloadBatch {
             name_order,
             output_dir,
             session,
-            ..
+            limits,
         } = self;
         let cloud = Cloud::new(session)?;
         let downloader = Downloader::new()?;
+        let limit = downloader.connection_limit();
+        if limits.connections * limits.concurrent_tasks > limit {
+            snapshot.lock().unwrap().logs.push(
+                Level::Info,
+                format!("为保证文件和断点正常写入，所有任务合计最多使用 {limit} 路分片连接。"),
+            );
+        }
         let plan = batch::plan(&output_dir, entries, async |id: String| {
             let mut children = cloud.list_all(&source, &id).await?;
             name_order.sort(&mut children);

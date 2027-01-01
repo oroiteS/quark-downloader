@@ -212,6 +212,8 @@ async fn run_download(
                 result.segments
             ),
             DownloadEvent::Planned { .. }
+            | DownloadEvent::CheckpointWarning(_)
+            | DownloadEvent::CheckpointRestored
             | DownloadEvent::Reconnecting { .. }
             | DownloadEvent::Retry { .. } => {}
         }

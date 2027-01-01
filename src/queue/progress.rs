@@ -757,7 +757,9 @@ impl DownloadState {
                 return;
             }
             DownloadEvent::Progress { written, total, .. } => (written, total, false),
-            DownloadEvent::Finished(_) => return,
+            DownloadEvent::CheckpointWarning(_)
+            | DownloadEvent::CheckpointRestored
+            | DownloadEvent::Finished(_) => return,
         };
         task.total = Some(total);
         let delta = written.saturating_sub(task.written);

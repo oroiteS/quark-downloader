@@ -1,7 +1,5 @@
 use super::*;
 
-const MAX_VISIBLE_LOGS: usize = 300;
-
 impl DownloaderView {
     fn copy_logs(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         let text = self.snapshot.lock().unwrap().logs.text();
@@ -218,7 +216,7 @@ impl DownloaderView {
 
     pub(super) fn render_tasks(
         &mut self,
-        snapshot: &Snapshot,
+        snapshot: &Arc<Snapshot>,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -243,7 +241,8 @@ impl DownloaderView {
                 .items_center()
                 .justify_center()
                 .gap_3()
-                .h(px(220.))
+                .flex_1()
+                .min_h(px(0.))
                 .rounded_xl()
                 .bg(p.surface)
                 .border_1()
@@ -252,15 +251,33 @@ impl DownloaderView {
                 .child(div().text_color(status_color).child(snapshot.phase.label()))
                 .child(primary("task-home", "选择文件", p).on_click(cx.listener(Self::show_home)))
         } else {
-            let mut area = div().flex().flex_col().gap_3();
+            let mut area = div().flex().flex_col().flex_1().min_h(px(0.)).gap_3();
             if snapshot.phase == Phase::Planning || snapshot.tasks.is_empty() {
                 area = area.child(render_batch_summary(snapshot, status_color, p));
             } else {
-                area = area.child(render_batch_strip(snapshot, status_color, p));
-                for task in &snapshot.tasks {
-                    let selected = self.selected_tasks.contains(&task.id);
-                    area = area.child(self.render_task_row(task, selected, p, cx));
-                }
+                area = area.child(render_batch_strip(snapshot, status_color, p).flex_shrink_0());
+                // 同一帧的计数和行都来自同一份快照。仅构建视口附近的任务。
+                let frame = Arc::clone(snapshot);
+                let palette = *p;
+                let rows = gpui::uniform_list(
+                    "download-task-rows",
+                    frame.tasks.len(),
+                    cx.processor(move |view, range: Range<usize>, _, cx| {
+                        frame.tasks[range]
+                            .iter()
+                            .map(|task| {
+                                let selected = view.selected_tasks.contains(&task.id);
+                                div()
+                                    .w_full()
+                                    .h(px(90.))
+                                    .child(view.render_task_row(task, selected, &palette, cx))
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(self.task_scroll.clone())
+                .size_full();
+                area = area.child(div().flex_1().min_h(px(0.)).overflow_hidden().child(rows));
             }
             area
         };
@@ -321,34 +338,44 @@ impl DownloaderView {
                 )
         });
 
+        // 日志尾部自动跟随，向上翻阅时由 ListState 保留当前可见行。
         let seq = snapshot.logs.seq();
         if seq != self.seen_logs {
-            let near_bottom = self.seen_logs == 0
-                || self.log_scroll.offset().y + self.log_scroll.max_offset().height <= px(32.);
-            if near_bottom {
-                self.log_scroll.scroll_to_bottom();
+            let old = self.log_scroll.item_count();
+            let count = snapshot.logs.lines().len();
+            let added = seq.wrapping_sub(self.seen_logs) as usize;
+            if added >= count || old + added < count {
+                self.log_scroll.reset(count);
+            } else {
+                let retained = count - added;
+                if old > retained {
+                    self.log_scroll.splice(0..old - retained, 0);
+                }
+                self.log_scroll.splice(retained..retained, added);
             }
             self.seen_logs = seq;
         }
 
-        let log_section = self.render_logs(snapshot, p, cx);
-
         div()
             .flex()
             .flex_col()
-            .gap_5()
-            .p(px(32.))
+            .size_full()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .gap_3()
+            .px(px(24.))
+            .py(px(20.))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_1()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .flex_shrink_0()
+                    .gap_2()
                     .child(heading("任务"))
-                    .child(div().text_xs().text_color(p.muted).child(
-                    "右键任务行可单独暂停 / 恢复 / 取消 / 删除本地文件 · 文件需下载部分才可播放",
-                )),
+                    .child(self.task_commands(snapshot, p, cx)),
             )
-            .child(self.task_commands(snapshot, p, cx))
             .when(self.confirm_clear, |el| {
                 el.child(
                     div()
@@ -359,7 +386,7 @@ impl DownloaderView {
             })
             .when_some(delete_banner, |el, banner| el.child(banner))
             .child(content)
-            .child(log_section)
+            .child(self.render_logs(snapshot, p, cx))
     }
 
     fn render_task_row(
@@ -449,10 +476,13 @@ impl DownloaderView {
             .w_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .px(px(18.))
-            .py(px(14.))
-            .rounded_xl()
+            .h(px(82.))
+            .justify_center()
+            .gap(px(3.))
+            .line_height(px(18.))
+            .px(px(16.))
+            .py(px(5.))
+            .rounded_lg()
             .bg(if selected { p.surface_alt } else { p.surface })
             .border_1()
             .border_color(if selected { p.accent } else { p.border })
@@ -692,11 +722,9 @@ impl DownloaderView {
         let copied = self
             .logs_copied_at
             .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
-        let total_lines = snapshot.logs.lines().len();
-        let skipped = total_lines.saturating_sub(MAX_VISIBLE_LOGS);
-
         let header = div()
             .flex()
+            .flex_shrink_0()
             .flex_wrap()
             .items_center()
             .justify_between()
@@ -713,7 +741,7 @@ impl DownloaderView {
                             .child("运行日志"),
                     )
                     .child(div().text_xs().text_color(p.muted).child(format!(
-                        "单文件 {} 路 · 同时 {} 个任务",
+                        "单文件最多 {} 路，同时最多 {} 个任务",
                         limits.connections, limits.concurrent_tasks
                     ))),
             )
@@ -741,60 +769,60 @@ impl DownloaderView {
                 )
             });
 
+        let body = div()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_hidden()
+            .rounded_lg()
+            .bg(p.sidebar)
+            .border_1()
+            .border_color(p.border);
         let body = if snapshot.logs.is_empty() {
-            div()
-                .h(px(140.))
-                .w_full()
-                .rounded_lg()
-                .bg(p.sidebar)
-                .border_1()
-                .border_color(p.border)
-                .flex()
+            body.flex()
                 .items_center()
                 .justify_center()
                 .px(px(16.))
                 .text_xs()
                 .text_color(p.muted)
-                .child("开始下载后，这里会按时间显示分片规划、速度、重试与错误日志。")
-                .into_any_element()
+                .child("开始下载后，这里会显示进度、重试和错误日志。")
         } else {
-            div()
-                .id("logs-scroll")
-                .h(px(260.))
-                .w_full()
-                .p(px(14.))
-                .rounded_lg()
-                .bg(p.sidebar)
-                .border_1()
-                .border_color(p.border)
-                .overflow_y_scroll()
-                .track_scroll(&self.log_scroll)
-                .flex()
-                .flex_col()
-                .gap_1()
-                .text_xs()
-                .line_height(px(18.))
-                .when(skipped > 0, |el| {
-                    el.child(div().text_color(p.muted).mb(px(4.)).child(format!(
-                        "仅展示最近 {MAX_VISIBLE_LOGS} 条日志，点击「复制日志」可复制全部 {total_lines} 条。"
-                    )))
-                })
-                .children(snapshot.logs.lines().iter().skip(skipped).map(|line| {
+            let logs = snapshot.logs.clone();
+            let palette = *p;
+            body.child(
+                gpui::list(self.log_scroll.clone(), move |index, _, _| {
+                    let line = &logs.lines()[index];
                     let color = match line.level {
-                        Level::Error => p.danger,
-                        Level::Warn => p.accent,
-                        Level::Info => p.text,
-                        Level::Debug => p.muted,
+                        Level::Error => palette.danger,
+                        Level::Warn => palette.accent,
+                        Level::Info => palette.text,
+                        Level::Debug => palette.muted,
                     };
                     div()
                         .w_full()
+                        .px(px(12.))
+                        .py(px(2.))
+                        .text_xs()
+                        .line_height(px(18.))
                         .text_color(color)
                         .child(line.text.to_string())
-                }))
-                .into_any_element()
+                        .into_any_element()
+                })
+                .size_full()
+                .py(px(6.)),
+            )
         };
 
-        div().flex().flex_col().gap_3().child(header).child(body)
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .h(relative(0.33))
+            .min_h(px(120.))
+            .max_h(px(360.))
+            .flex_shrink_0()
+            .child(header)
+            .child(body)
     }
 }
 
