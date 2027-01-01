@@ -42,7 +42,7 @@ feiwu download '<夸克直链>' '<下载文件夹>' 32
 
 Rust 项目禁止在本地编译。所有 Rust 测试、桌面构建和命令行打包统一由 `.github/workflows/rust-release.yml` 执行。
 
-推送 `refactor/rust-gpui` 后，GitHub Actions 会生成以下产物：
+推送 `main` 分支后，GitHub Actions 会生成以下产物；推送 `v*` 标签会自动发布对应的 GitHub Release：
 
 - macOS `feiwu-macos`，包含 DMG
 - Windows `feiwu-windows-x86_64`，包含 EXE 和 portable.zip

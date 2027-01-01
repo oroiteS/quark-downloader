@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   pull_request:
   push:
-    branches: ["refactor/rust-gpui"]
+    branches: ["main", "refactor/rust-gpui"]
     tags: ["v*"]
 
 permissions:
@@ -101,7 +101,12 @@ jobs:
           sips -z 512 512 assets/icon.png --out /tmp/feiwu.iconset/icon_256x256@2x.png >/dev/null
           sips -z 1024 1024 assets/icon.png --out /tmp/feiwu.iconset/icon_512x512@2x.png >/dev/null
           iconutil -c icns /tmp/feiwu.iconset -o dist/feiwu.app/Contents/Resources/feiwu.icns
-          cat > dist/feiwu.app/Contents/Info.plist <<'PLIST'
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            APP_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          cat > dist/feiwu.app/Contents/Info.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
@@ -111,8 +116,8 @@ jobs:
             <key>CFBundleDisplayName</key><string>飞舞</string>
             <key>CFBundleIconFile</key><string>feiwu</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>0.2.0</string>
-            <key>CFBundleVersion</key><string>0.2.0</string>
+            <key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
+            <key>CFBundleVersion</key><string>${APP_VERSION}</string>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
           </dict></plist>
           PLIST
@@ -175,3 +180,45 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}.*
+
+  release:
+    name: release
+    needs: [core, desktop, cli]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          pattern: feiwu-*
+      - name: Collect release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          find release-artifacts -maxdepth 3
+          mkdir -p release-assets
+          cp release-artifacts/feiwu-macos/feiwu-macos.dmg release-assets/
+          cp release-artifacts/feiwu-macos/feiwu-macos.app.zip release-assets/
+          cp release-artifacts/feiwu-windows-x86_64/feiwu-windows-x86_64-portable.zip release-assets/
+          cp release-artifacts/feiwu-linux-x86_64/feiwu-linux-x86_64.AppImage release-assets/
+          cp release-artifacts/feiwu-linux-x86_64/feiwu-linux-x86_64.tar.gz release-assets/
+          cp release-artifacts/feiwu-cli-macos/feiwu-cli-macos.tar.gz release-assets/
+          cp release-artifacts/feiwu-cli-windows-x86_64/feiwu-cli-windows-x86_64.zip release-assets/
+          cp release-artifacts/feiwu-cli-linux-x86_64/feiwu-cli-linux-x86_64.tar.gz release-assets/
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-assets
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber release-assets/*
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes release-assets/*
+          fi
